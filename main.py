@@ -957,7 +957,3 @@ def main():
 
 if __name__ == "__main__":
     main()
-
-    output.seek(0)
-
-    return output
