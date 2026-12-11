@@ -214,7 +214,6 @@ def set_state(key, value):
 # ==========================================
 # FINE DATABASE
 # ==========================================
-
 # ==========================================
 # SICUREZZA E AUTORIZZAZIONE
 # ==========================================
@@ -236,14 +235,15 @@ async def deny(update):
         await update.message.reply_text(
             "⛔ Accesso non autorizzato."
         )
-        # ==========================================
+
+
+# ==========================================
 # API DEXSCREENER
 # ==========================================
 
 def get_json(url):
 
     try:
-
         response = session.get(
             url,
             timeout=15
@@ -266,7 +266,6 @@ def get_json(url):
 def safe_float(value, default=0.0):
 
     try:
-
         result = float(value or 0)
 
         if not math.isfinite(result):
@@ -315,7 +314,6 @@ def get_token_pair(address):
 # ==========================================
 # FINE API
 # ==========================================
-
 # ==========================================
 # SCANNER TELEGRAM AVANZATO
 # ==========================================
@@ -889,12 +887,10 @@ def manage_positions():
 
         address = position[0]
         entry = safe_float(position[3])
-        quantity = safe_float(position[4])
-        invested = safe_float(position[5])
         highest = safe_float(position[6])
         opened = position[7]
 
-        if entry <= 0 or quantity <= 0 or invested <= 0:
+        if entry <= 0:
             continue
 
         pair = get_token_pair(address)
@@ -915,575 +911,26 @@ def manage_positions():
 
         highest = max(highest, price)
 
-        # ==================================
-        # CALCOLO PROFITTO NETTO
-        # INCLUSE LE COMMISSIONI
-        # ==================================
-
-        net_proceeds = (
-            quantity * price * (1 - FEE_RATE)
-        )
-
-        pnl_percent = (
-            (net_proceeds - invested) / invested
-        ) * 100
-
-        peak_percent = (
-            (highest - entry) / entry
-        ) * 100
-
-        # ==================================
-        # STOP LOSS MASSIMO 10%
-        # ==================================
-
-        if pnl_percent <= -STOP_LOSS * 100:
-
-            paper_sell(
-                position,
-                price,
-                "STOP LOSS 10%"
-            )
-
-            continue
-
-        # ==================================
-        # ANALISI SEGNALI RIBASSISTI
-        # ==================================
-
-        price_change = pair.get("priceChange") or {}
-
-        change_5m = safe_float(
-            price_change.get("m5")
-        )
-
-        change_1h = safe_float(
-            price_change.get("h1")
-        )
-
-        txns = pair.get("txns") or {}
-        txns_5m = txns.get("m5") or {}
-
-        buys = safe_float(txns_5m.get("buys"))
-        sells = safe_float(txns_5m.get("sells"))
-
-        total_transactions = buys + sells
-
-        buy_ratio = (
-            buys / total_transactions
-            if total_transactions > 0 else 0
-        )
-
-        # ==================================
-        # GRUPPO 1: MOMENTUM NEGATIVO
-        # ==================================
-
-        bearish_momentum = (
-            (change_5m <= -4 and change_1h < 0)
-            or change_1h <= -8
-        )
-
-        # ==================================
-        # GRUPPO 2: PRESSIONE VENDITORI
-        # ==================================
-
-        bearish_selling_pressure = (
-            total_transactions >= 8
-            and sells / max(total_transactions, 1) >= 0.65
-        )
-
-        # ==================================
-        # GRUPPO 3: DISCESA DAL MASSIMO
-        # ==================================
-
-        drawdown_from_peak = (
-            (highest - price) / highest * 100
-            if highest > 0 else 0
-        )
-
-        bearish_drawdown = (
-            drawdown_from_peak >= 6
-            or (
-                peak_percent >= 15
-                and drawdown_from_peak >= 4
-            )
-        )
-
-        # ==================================
-        # DECISIONE INTELLIGENTE DI VENDITA
-        # ==================================
-
-        bearish_signals = []
-
-        if bearish_momentum:
-            bearish_signals.append(
-                "MOMENTUM NEGATIVO"
-            )
-
-        if bearish_selling_pressure:
-            bearish_signals.append(
-                "PRESSIONE VENDITORI"
-            )
-
-        if bearish_drawdown:
-            bearish_signals.append(
-                "DISCESA DAL MASSIMO"
-            )
-
-        # Richiede almeno 2 segnali indipendenti.
-        # Una forte ripresa può evitare una vendita anticipata.
-        strong_recovery = (
-            change_5m > 5
-            and buy_ratio >= 0.65
-        )
-
-        if (
-            len(bearish_signals) >= 2
-            and not strong_recovery
-        ):
-
-            reason = (
-                "ALLERTA RIBASSISTA: "
-                + ", ".join(bearish_signals)
-            )
-
-            paper_sell(
-                position,
-                price,
-                reason
-            )
-
-            continue
-
-        # ==================================
-        # TRAILING STOP DINAMICO ORIGINALE
-        # ==================================
-
-        if peak_percent >= 15:
-
-            if peak_percent >= 100:
-                trailing_distance = 0.06
-
-            elif peak_percent >= 50:
-                trailing_distance = 0.08
-
-            else:
-                trailing_distance = TRAILING_DISTANCE
-
-            trailing_price = (
-                highest * (1 - trailing_distance)
-            )
-
-            if price <= trailing_price:
-
-                paper_sell(
-                    position,
-                    price,
-                    "TRAILING STOP DINAMICO"
-                )
-
-                continue
-
-        # ==================================
-        # TIME STOP ORIGINALE
-        # ==================================
-
-        try:
-
-            opened_at = datetime.fromisoformat(opened)
-
-            if opened_at.tzinfo is None:
-                opened_at = opened_at.replace(
-                    tzinfo=timezone.utc
-                )
-
-            age_hours = (
-                datetime.now(timezone.utc) - opened_at
-            ).total_seconds() / 3600
-
-        except Exception:
-
-            age_hours = 0
-
-        if age_hours >= TIME_STOP_HOURS:
-
-            if pnl_percent <= TIME_STOP_MIN_PNL:
-
-                paper_sell(
-                    position,
-                    price,
-                    "TIME STOP"
-                )
-
-                continue
-
-            # Se la posizione è debole e perde momentum
-            if (
-                pnl_percent < 5
-                and change_5m < 0
-                and change_1h < 0
-                and age_hours >= TIME_STOP_HOURS * 2
-            ):
-
-                paper_sell(
-                    position,
-                    price,
-                    "MOMENTUM DEBOLE"
-                )
-
-
-# ==========================================
-# FINE GESTIONE POSIZIONI
-# ==========================================
-# ==========================================
-# CLASSIFICA DEI MIGLIORI TOKEN
-# ==========================================
-
-def rank_candidates(addresses):
-
-    candidates = []
-
-    for address in addresses:
-
-        try:
-
-            token = analyze_pair(address)
-
-            if not token:
-                continue
-
-            if token["score"] < MIN_SCORE:
-                continue
-
-            candidates.append(token)
-
-        except Exception as e:
-
-            logging.error(
-                f"Errore analisi token {address}: {e}"
-            )
-
-    candidates.sort(
-        key=lambda x: x["score"],
-        reverse=True
+        pnl_percent = (price - entry) / entry * 100
+        peak_percent = (highest - entry) / entry * 100
+
+        # ----------------------------------
+        # STOP LOSS DI PROTEZIONE
+        # ----------------------------------
+                if total > 0 else 0
     )
-
-    return candidates
-
-
-# ==========================================
-# INVIO NOTIFICHE TELEGRAM
-# ==========================================
-
-async def send_event_notifications(context):
-
-    global pending_events
-
-    if not pending_events:
-        return
-
-    events = pending_events[:]
-    pending_events.clear()
-
-    for event in events:
-
-        try:
-
-            event_type = event.get("type")
-
-            if event_type == "BUY":
-
-                message = (
-                    "🟢 <b>FEDE AI — ACQUISTO PAPER</b>\n\n"
-                    f"Token: <b>{html.escape(str(event.get('symbol', 'N/A')))}</b>\n"
-                    f"Prezzo: <code>{event.get('price', 0):.10f}</code>\n"
-                    f"Importo: <b>${event.get('amount', 0):.2f}</b>\n"
-                )
-
-            elif event_type == "SELL":
-
-                pnl = event.get("pnl", 0)
-
-                emoji = "🟢" if pnl >= 0 else "🔴"
-
-                message = (
-                    f"{emoji} <b>FEDE AI — VENDITA PAPER</b>\n\n"
-                    f"Token: <b>{html.escape(str(event.get('symbol', 'N/A')))}</b>\n"
-                    f"Prezzo: <code>{event.get('price', 0):.10f}</code>\n"
-                    f"Profitto/Perdita: <b>${pnl:.4f}</b>\n"
-                    f"Motivo: {html.escape(str(event.get('reason', 'N/A')))}\n"
-                )
-
-            else:
-
-                continue
-
-            await context.bot.send_message(
-                chat_id=int(ADMIN_USER_ID),
-                text=message,
-                parse_mode="HTML"
-            )
-
-        except Exception as e:
-
-            logging.error(
-                f"Errore invio notifica: {e}"
-            )
-
-            pending_events.append(event)
-
-
-# ==========================================
-# FINE PARTE 7
-# ==========================================
-# ==========================================
-# SCANSIONE AUTOMATICA
-# ==========================================
-
-async def run_scan(context=None):
-
-    global latest_candidates
-
-    if scan_lock.locked():
-        return
-
-    async with scan_lock:
-
-        try:
-
-            logging.info("Avvio scansione FEDE AI")
-
-            addresses = await asyncio.to_thread(
-                discover_tokens
-            )
-
-            if not addresses:
-                logging.info("Nessun token trovato")
-                return
-
-            candidates = await asyncio.to_thread(
-                rank_candidates,
-                addresses
-            )
-
-            latest_candidates = {
-                token["address"]: token
-                for token in candidates
-            }
-
-            # Gestione delle posizioni aperte
-            await asyncio.to_thread(
-                manage_positions
-            )
-
-            # Acquisto dei migliori candidati
-            for token in candidates:
-
-                try:
-
-                    await asyncio.to_thread(
-                        paper_buy,
-                        token
-                    )
-
-                except Exception as e:
-
-                    logging.error(
-                        f"Errore acquisto paper: {e}"
-                    )
-
-            if context:
-                await send_event_notifications(context)
-
-            logging.info(
-                f"Scansione completata: "
-                f"{len(candidates)} candidati"
-            )
-
-        except Exception as e:
-
-            logging.exception(
-                f"Errore durante la scansione: {e}"
-            )
-
-
-# ==========================================
-# COMANDO START
-# ==========================================
-
-async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
-
-    if not authorized(update):
-        await deny(update)
-        return
-
-    await update.message.reply_text(
-        "🤖 FEDE AI TRADING BOT\n\n"
-        "Bot attivo in modalità PAPER.\n"
-        "Usa /help per vedere i comandi."
-    )
-
-
-# ==========================================
-# COMANDO HELP
-# ==========================================
-
-async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
-
-    if not authorized(update):
-        await deny(update)
-        return
-
-    await update.message.reply_text(
-        "🤖 FEDE AI — COMANDI\n\n"
-        "/start - Avvia il bot\n"
-        "/help - Mostra i comandi\n"
-        "/status - Stato del bot\n"
-        "/balance - Saldo disponibile\n"
-        "/portfolio - Posizioni aperte\n"
-        "/stats - Statistiche trading\n"
-        "/market - Migliori token trovati\n"
-        "/scan - Avvia scansione manuale\n"
-        "/grafico - Grafico del saldo"
-    )
-
-
-# ==========================================
-# COMANDO STATUS
-# ==========================================
-
-async def status(update: Update, context: ContextTypes.DEFAULT_TYPE):
-
-    if not authorized(update):
-        await deny(update)
-        return
-
-    balance = get_balance()
-    positions = get_positions()
-
-    await update.message.reply_text(
-        "🤖 FEDE AI — STATUS\n\n"
-        "Stato: ATTIVO\n"
-        "Modalità: PAPER\n"
-        f"Saldo: ${balance:.2f}\n"
-        f"Posizioni aperte: {len(positions)}"
-    )
-
-
-# ==========================================
-# COMANDO BALANCE
-# ==========================================
-
-async def balance_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
-
-    if not authorized(update):
-        await deny(update)
-        return
-
-    balance = get_balance()
-
-    await update.message.reply_text(
-        f"💰 Saldo disponibile: ${balance:.2f}"
-    )
-
-
-# ==========================================
-# FINE PARTE 8
-# ==========================================
-# ==========================================
-# COMANDO PORTFOLIO
-# ==========================================
-
-async def portfolio(update: Update, context: ContextTypes.DEFAULT_TYPE):
-
-    if not authorized(update):
-        await deny(update)
-        return
-
-    positions = get_positions()
-
-    if not positions:
-
-        await update.message.reply_text(
-            "📂 Nessuna posizione aperta."
-        )
-
-        return
-
-    message = "📊 FEDE AI — PORTFOLIO\n\n"
-
-    for position in positions:
-
-        address = position[0]
-        symbol = position[1]
-        entry = safe_float(position[3])
-        quantity = safe_float(position[4])
-        invested = safe_float(position[5])
-
-        pair = get_token_pair(address)
-
-        if pair:
-            price = safe_float(pair.get("priceUsd"))
-        else:
-            price = entry
-
-        value = quantity * price * (1 - FEE_RATE)
-
-        pnl = value - invested
-
-        pnl_percent = (
-            pnl / invested * 100
-            if invested > 0 else 0
-        )
-
-        emoji = "🟢" if pnl >= 0 else "🔴"
-
-        message += (
-            f"{emoji} <b>{html.escape(str(symbol))}</b>\n"
-            f"Investito: ${invested:.2f}\n"
-            f"Valore netto: ${value:.2f}\n"
-            f"P/L: ${pnl:.4f} ({pnl_percent:.2f}%)\n\n"
-        )
-
-    await update.message.reply_text(
-        message,
-        parse_mode="HTML"
-    )
-
-
-# ==========================================
-# COMANDO STATS
-# ==========================================
-
-async def stats(update: Update, context: ContextTypes.DEFAULT_TYPE):
-
-    if not authorized(update):
-        await deny(update)
-        return
-
-    conn = db()
-    cur = conn.cursor()
-
-    cur.execute(
-        "SELECT COUNT(*), SUM(pnl) FROM trades WHERE type='SELL'"
-    )
-
-    result = cur.fetchone()
-
-    conn.close()
-
-    total_trades = result[0] or 0
-    total_pnl = result[1] or 0
 
     await update.message.reply_text(
         "📈 FEDE AI — STATISTICHE\n\n"
-        f"Operazioni chiuse: {total_trades}\n"
-        f"Profitto/Perdita totale: ${total_pnl:.4f}"
+        f"Vendite completate: {total}\n"
+        f"Trade positivi: {wins}\n"
+        f"Trade negativi: {losses}\n"
+        f"Win rate: {win_rate:.1f}%\n"
+        f"Profitto/perdita realizzata: ${pnl:+.4f}\n"
+        f"Saldo disponibile: ${get_balance():.2f}\n\n"
+        "🧪 Risultati simulati PAPER."
     )
 
-
-# ==========================================
-# COMANDO MARKET
-# ==========================================
 
 async def market(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
@@ -1491,42 +938,41 @@ async def market(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await deny(update)
         return
 
-    if not latest_candidates:
-
-        await update.message.reply_text(
-            "🔎 Nessun candidato disponibile. "
-            "Attendi la prossima scansione."
-        )
-
-        return
-
     candidates = sorted(
         latest_candidates.values(),
         key=lambda x: x["score"],
         reverse=True
-    )
+    )[:10]
 
-    message = "🚀 FEDE AI — MIGLIORI TOKEN\n\n"
+    if not candidates:
+        await update.message.reply_text(
+            "🔎 Nessuna candidata disponibile.\n"
+            "Prova /scan."
+        )
+        return
 
-    for token in candidates[:10]:
+    lines = ["🧠 FEDE AI — MIGLIORI CANDIDATE\n"]
 
-        message += (
-            f"⭐ <b>{html.escape(str(token['symbol']))}</b>\n"
+    for token in candidates:
+
+        symbol = html.escape(str(token["symbol"]))
+
+        lines.append(
+            f"🪙 <b>{symbol}</b>\n"
             f"Score: {token['score']}/100\n"
-            f"Prezzo: {token['price']:.10f}\n"
-            f"Market Cap: ${token['market_cap']:,.0f}\n"
-            f"Liquidità: ${token['liquidity']:,.0f}\n\n"
+            f"Market cap: ${token['market_cap']:,.0f}\n"
+            f"Liquidità: ${token['liquidity']:,.0f}\n"
+            f"Volume 5m: ${token['volume_5m']:,.0f}\n"
+            f"Acquisti: {token['buy_ratio'] * 100:.1f}%\n"
+            f"<a href=\"{html.escape(token['url'])}\">DexScreener</a>\n"
         )
 
     await update.message.reply_text(
-        message,
-        parse_mode="HTML"
+        "\n".join(lines),
+        parse_mode="HTML",
+        disable_web_page_preview=True
     )
 
-
-# ==========================================
-# COMANDO SCAN
-# ==========================================
 
 async def scan_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
@@ -1535,18 +981,18 @@ async def scan_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
 
     await update.message.reply_text(
-        "🔍 Scansione manuale avviata..."
+        "🔎 FEDE AI: avvio scansione..."
     )
 
     await run_scan(context)
 
     await update.message.reply_text(
-        "✅ Scansione completata."
+        "✅ Scansione terminata. Usa /market per vedere le candidate."
     )
 
 
 # ==========================================
-# COMANDO GRAFICO
+# GRAFICO RISULTATI
 # ==========================================
 
 async def grafico(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -1555,140 +1001,91 @@ async def grafico(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await deny(update)
         return
 
-    conn = db()
-    cur = conn.cursor()
+    with db() as con:
 
-    cur.execute(
-        "SELECT timestamp, balance FROM snapshots ORDER BY id ASC"
-    )
+        rows = con.execute(
+            """
+            SELECT timestamp, pnl
+            FROM trades
+            WHERE side = 'SELL'
+            ORDER BY id ASC
+            """
+        ).fetchall()
 
-    rows = cur.fetchall()
-
-    conn.close()
-
-    if len(rows) < 2:
-
+    if not rows:
         await update.message.reply_text(
-            "📉 Non ci sono ancora dati sufficienti "
-            "per creare il grafico."
+            "📊 Non ci sono ancora vendite sufficienti per creare il grafico."
         )
-
         return
 
-    timestamps = [
-        row[0] for row in rows
-    ]
+    cumulative = []
+    total = 0
 
-    balances = [
-        row[1] for row in rows
-    ]
+    for row in rows:
+        total += safe_float(row[1])
+        cumulative.append(total)
 
-    plt.figure(figsize=(10, 5))
-
-    plt.plot(
-        timestamps,
-        balances,
-        marker="o"
-    )
-
-    plt.title("FEDE AI — Andamento saldo PAPER")
-    plt.xlabel("Tempo")
-    plt.ylabel("Saldo ($)")
+    plt.figure(figsize=(9, 5))
+    plt.plot(range(1, len(cumulative) + 1), cumulative)
+    plt.axhline(0)
+    plt.title("FEDE AI — Profitto/Perdita PAPER")
+    plt.xlabel("Vendite")
+    plt.ylabel("Profitto / Perdita ($)")
     plt.grid(True)
 
     buffer = BytesIO()
 
     plt.tight_layout()
-
-    plt.savefig(
-        buffer,
-        format="png"
-    )
-
+    plt.savefig(buffer, format="png")
     plt.close()
 
     buffer.seek(0)
 
     await update.message.reply_photo(
         photo=buffer,
-        caption="📊 FEDE AI — Grafico saldo"
+        caption=f"📈 Risultato realizzato: ${total:+.4f}"
     )
 
 
 # ==========================================
-# FINE PARTE 9
-# ==========================================
-# ==========================================
-# AVVIO FEDE AI
+# AVVIO BOT
 # ==========================================
 
 def main():
 
     if not BOT_TOKEN:
-        raise RuntimeError(
-            "BOT_TOKEN non configurato."
-        )
+        raise RuntimeError("BOT_TOKEN mancante.")
 
     if not ADMIN_USER_ID:
-        raise RuntimeError(
-            "ADMIN_USER_ID non configurato."
-        )
+        raise RuntimeError("ADMIN_USER_ID mancante.")
 
     init_db()
 
-    application = (
+    app = (
         Application.builder()
         .token(BOT_TOKEN)
         .build()
     )
 
-    application.add_handler(
-        CommandHandler("start", start)
-    )
+    app.add_handler(CommandHandler("start", start))
+    app.add_handler(CommandHandler("help", help_command))
+    app.add_handler(CommandHandler("status", status))
+    app.add_handler(CommandHandler("balance", balance))
+    app.add_handler(CommandHandler("portfolio", portfolio))
+    app.add_handler(CommandHandler("stats", stats))
+    app.add_handler(CommandHandler("market", market))
+    app.add_handler(CommandHandler("scan", scan_command))
+    app.add_handler(CommandHandler("grafico", grafico))
 
-    application.add_handler(
-        CommandHandler("help", help_command)
-    )
-
-    application.add_handler(
-        CommandHandler("status", status)
-    )
-
-    application.add_handler(
-        CommandHandler("balance", balance_command)
-    )
-
-    application.add_handler(
-        CommandHandler("portfolio", portfolio)
-    )
-
-    application.add_handler(
-        CommandHandler("stats", stats)
-    )
-
-    application.add_handler(
-        CommandHandler("market", market)
-    )
-
-    application.add_handler(
-        CommandHandler("scan", scan_command)
-    )
-
-    application.add_handler(
-        CommandHandler("grafico", grafico)
-    )
-
-    application.job_queue.run_repeating(
+    app.job_queue.run_repeating(
         run_scan,
         interval=SCAN_INTERVAL,
         first=10
     )
 
-    logging.info(
-        "FEDE AI TRADING BOT avviato."
-    )
+    log.info("FEDE AI avviato in modalità PAPER.")
 
-    application.run_polling()
+    app.run_polling()
 
 
 if __name__ == "__main__":
