@@ -52,7 +52,7 @@ MIN_VOLUME_5M = 500
 MIN_SCORE = 75
 
 # Gestione rischio
-STOP_LOSS = 0.10
+STOP_LOSS = 0.20
 TRAILING_ACTIVATION = 0.15
 TRAILING_DISTANCE = 0.12
 
@@ -873,6 +873,87 @@ def paper_sell(position, price, reason):
 
 
 # ==========================================
+# VENDITA PARZIALE PAPER
+# ==========================================
+
+def paper_sell_partial(position, price, percent, reason):
+
+    address = position[0]
+    symbol = position[1]
+    quantity = safe_float(position[4])
+    invested = safe_float(position[5])
+
+    price = safe_float(price)
+    percent = safe_float(percent)
+
+    if price <= 0 or quantity <= 0 or percent <= 0 or percent > 100:
+        return False
+
+    sell_quantity = quantity * percent / 100
+    remaining_quantity = quantity - sell_quantity
+    remaining_invested = invested * (1 - percent / 100)
+
+    proceeds = sell_quantity * price * (1 - FEE_RATE)
+    pnl = proceeds - invested * percent / 100
+
+    now = datetime.now(timezone.utc).isoformat()
+
+    with db() as con:
+
+        current = con.execute(
+            "SELECT quantity FROM positions WHERE address=?",
+            (address,)
+        ).fetchone()
+
+        if not current:
+            return False
+
+        con.execute(
+            """
+            UPDATE account
+            SET balance = balance + ?
+            WHERE id = 1
+            """,
+            (proceeds,)
+        )
+
+        con.execute(
+            """
+            UPDATE positions
+            SET quantity=?, invested=?
+            WHERE address=?
+            """,
+            (remaining_quantity, remaining_invested, address)
+        )
+
+        con.execute(
+            """
+            INSERT INTO trades
+            (address, symbol, side, price, quantity, pnl, timestamp)
+            VALUES (?, ?, 'SELL', ?, ?, ?, ?)
+            """,
+            (address, symbol, price, sell_quantity, pnl, now)
+        )
+
+    pending_events.append({
+        "side": "SELL",
+        "symbol": symbol,
+        "address": address,
+        "price": price,
+        "proceeds": proceeds,
+        "pnl": pnl,
+        "reason": reason
+    })
+
+    log.info(
+        "PAPER PARTIAL SELL %s | %.1f%% | PNL %.4f | %s",
+        symbol, percent, pnl, reason
+    )
+
+    return True
+
+
+# ==========================================
 # FINE MOTORE PAPER
 # ==========================================
 # ==========================================
@@ -978,45 +1059,147 @@ def manage_positions():
 
             opened_at = datetime.fromisoformat(opened)
 
+
+def manage_positions():
+
+    positions = get_positions()
+
+    for position in positions:
+
+        address = position[0]
+        entry = safe_float(position[3])
+        highest = safe_float(position[6])
+        opened = position[7]
+
+        if entry <= 0:
+            continue
+
+        pair = get_token_pair(address)
+
+        if not pair:
+            continue
+
+        price = safe_float(pair.get("priceUsd"))
+
+        if price <= 0:
+            continue
+
+        save_snapshot(address, price)
+        update_highest(address, price)
+
+        highest = max(highest, price)
+
+        pnl_percent = (price - entry) / entry * 100
+        peak_percent = (highest - entry) / entry * 100
+
+        # STOP LOSS FINALE -20%
+        if pnl_percent <= -20:
+            paper_sell(position, price, "STOP LOSS -20%")
+            continue
+
+        # VENDITE PARZIALI IN PERDITA
+        loss_10 = f"partial_{address}_{opened}_loss_10"
+        loss_15 = f"partial_{address}_{opened}_loss_15"
+
+        if pnl_percent <= -15:
+
+            if get_state(loss_10, "0") != "1":
+                if paper_sell_partial(position, price, 50, "PERDITA -10%"):
+                    set_state(loss_10, "1")
+
+            position = next(
+                (p for p in get_positions() if p[0] == address),
+                None
+            )
+
+            if position is None:
+                continue
+
+            if get_state(loss_15, "0") != "1":
+                if paper_sell_partial(position, price, 50, "PERDITA -15%"):
+                    set_state(loss_15, "1")
+
+            continue
+
+        if pnl_percent <= -10 and get_state(loss_10, "0") != "1":
+            if paper_sell_partial(position, price, 50, "PERDITA -10%"):
+                set_state(loss_10, "1")
+            continue
+
+        # VENDITE PARZIALI IN PROFITTO
+        profit_targets = [
+            (50, 20),
+            (40, 20),
+            (30, 20),
+            (20, 20),
+            (10, 20)
+        ]
+
+        for target, percent in profit_targets:
+
+            profit_key = f"partial_{address}_{opened}_profit_{target}"
+
+            if pnl_percent >= target and get_state(profit_key, "0") != "1":
+
+                if paper_sell_partial(
+                    position,
+                    price,
+                    percent,
+                    f"PROFITTO +{target}%"
+                ):
+                    set_state(profit_key, "1")
+
+                break
+
+        # TRAILING STOP DINAMICO
+        if peak_percent >= 15:
+
+            if peak_percent >= 100:
+                trailing_distance = 0.06
+            elif peak_percent >= 50:
+                trailing_distance = 0.08
+            else:
+                trailing_distance = TRAILING_DISTANCE
+
+            trailing_price = highest * (1 - trailing_distance)
+
+            if price <= trailing_price:
+                paper_sell(position, price, "TRAILING STOP DINAMICO")
+                continue
+
+        # CONTROLLO MOMENTUM
+        price_change = pair.get("priceChange") or {}
+
+        change_5m = safe_float(price_change.get("m5"))
+        change_1h = safe_float(price_change.get("h1"))
+
+        # TIME STOP
+        try:
+            opened_at = datetime.fromisoformat(opened)
+
             if opened_at.tzinfo is None:
-                opened_at = opened_at.replace(
-                    tzinfo=timezone.utc
-                )
+                opened_at = opened_at.replace(tzinfo=timezone.utc)
 
             age_hours = (
                 datetime.now(timezone.utc) - opened_at
             ).total_seconds() / 3600
 
         except Exception:
-
             age_hours = 0
 
         if age_hours >= TIME_STOP_HOURS:
 
             if pnl_percent <= TIME_STOP_MIN_PNL:
-
-                paper_sell(
-                    position,
-                    price,
-                    "TIME STOP"
-                )
-
+                paper_sell(position, price, "TIME STOP")
                 continue
 
-            # Se la posizione è debole e perde momentum
             if (
                 pnl_percent < 5
                 and change_5m < 0
                 and change_1h < 0
                 and age_hours >= TIME_STOP_HOURS * 2
             ):
-
-                paper_sell(
-                    position,
-                    price,
-                    "MOMENTUM DEBOLE"
-                )
-
+                paper_sell(position, price, "MOMENTUM DEBOLE")
 
 # ==========================================
 # CLASSIFICA DEI MIGLIORI TOKEN
