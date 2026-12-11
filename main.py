@@ -1,17 +1,23 @@
 import os
 import re
 import time
+import math
 import html
 import sqlite3
 import asyncio
 import logging
-import urllib.request
+import requests
+import matplotlib
+
+matplotlib.use("Agg")
+
+import matplotlib.pyplot as plt
 
 from datetime import datetime, timezone
 from html.parser import HTMLParser
 from urllib.parse import unquote
+from io import BytesIO
 
-import requests
 from telegram import Update
 from telegram.ext import (
     Application,
@@ -19,12 +25,15 @@ from telegram.ext import (
     ContextTypes,
 )
 
-# FEDE AI ULTIMATE
+# ==========================================
+# FEDE AI ULTIMATE — ADVANCED PAPER SYSTEM
+# ==========================================
 
 BOT_TOKEN = os.getenv("BOT_TOKEN", "")
 ADMIN_USER_ID = os.getenv("ADMIN_USER_ID", "")
 
 DB_FILE = "paper_trading.db"
+
 CHANNEL_URL = "https://t.me/s/solearlytrending"
 DEX_BASE = "https://api.dexscreener.com"
 
@@ -36,16 +45,24 @@ SCAN_INTERVAL = 60
 
 MIN_MARKET_CAP = 15_000
 MAX_MARKET_CAP = 5_000_000
+
 MIN_LIQUIDITY = 5_000
 MIN_VOLUME_5M = 500
 
-MIN_SCORE = 72
+MIN_SCORE = 75
 
+# Gestione rischio
 STOP_LOSS = 0.20
 TRAILING_ACTIVATION = 0.15
 TRAILING_DISTANCE = 0.12
+
 TIME_STOP_HOURS = 4
 TIME_STOP_MIN_PNL = -5.0
+
+# Filtri aggiuntivi
+MIN_BUYS_5M = 3
+MAX_BUY_RATIO = 0.95
+MIN_LIQUIDITY_MC_RATIO = 0.03
 
 logging.basicConfig(
     level=logging.INFO,
@@ -55,20 +72,27 @@ logging.basicConfig(
 log = logging.getLogger("FEDE_AI")
 
 session = requests.Session()
-session.headers.update({"User-Agent": "FEDE-AI/3.0"})
+
+session.headers.update({
+    "User-Agent": "FEDE-AI-ULTIMATE/4.0"
+})
 
 latest_candidates = {}
-scan_lock = asyncio.Lock()
 
-# =====================================================
-# DATABASE — COMPATIBILE CON IL VECCHIO BOT
-# =====================================================
+scan_lock = asyncio.Lock()
+# ==========================================
+# DATABASE FEDE AI
+# ==========================================
 
 def db():
-    return sqlite3.connect(DB_FILE, timeout=30)
+    con = sqlite3.connect(DB_FILE, timeout=30)
+    con.execute("PRAGMA journal_mode=WAL")
+    con.execute("PRAGMA busy_timeout=30000")
+    return con
 
 
 def init_db():
+
     with db() as con:
 
         con.execute("""
@@ -126,12 +150,13 @@ def init_db():
 
         if row is None:
             con.execute(
-                "INSERT INTO account VALUES (1, ?)",
+                "INSERT INTO account (id, balance) VALUES (1, ?)",
                 (START_BALANCE,)
             )
 
 
 def get_balance():
+
     with db() as con:
         row = con.execute(
             "SELECT balance FROM account WHERE id=1"
@@ -141,36 +166,60 @@ def get_balance():
 
 
 def get_positions():
+
     with db() as con:
-        return con.execute(
-            """
+        return con.execute("""
             SELECT address, symbol, name, entry,
                    quantity, invested, highest, opened
             FROM positions
-            """
-        ).fetchall()
+        """).fetchall()
 
 
 def save_snapshot(address, price):
+
     with db() as con:
-        con.execute(
-            """
+        con.execute("""
             INSERT INTO snapshots
             (address, price, timestamp)
             VALUES (?, ?, ?)
-            """,
-            (
-                address,
-                float(price),
-                datetime.now(timezone.utc).isoformat()
-            )
-        )
-        
-# =====================================================
+        """, (
+            address,
+            float(price),
+            datetime.now(timezone.utc).isoformat()
+        ))
+
+
+def get_state(key, default=None):
+
+    with db() as con:
+        row = con.execute(
+            "SELECT value FROM bot_state WHERE key=?",
+            (key,)
+        ).fetchone()
+
+    return row[0] if row else default
+
+
+def set_state(key, value):
+
+    with db() as con:
+        con.execute("""
+            INSERT INTO bot_state (key, value)
+            VALUES (?, ?)
+            ON CONFLICT(key)
+            DO UPDATE SET value=excluded.value
+        """, (key, str(value)))
+
+
+# ==========================================
+# FINE DATABASE
+# ==========================================
+# ==========================================
 # SICUREZZA E AUTORIZZAZIONE
-# =====================================================
+# ==========================================
 
 def authorized(update):
+
     if not update.effective_user:
         return False
 
@@ -181,28 +230,55 @@ def authorized(update):
 
 
 async def deny(update):
+
     if update.message:
         await update.message.reply_text(
             "⛔ Accesso non autorizzato."
         )
 
 
-# =====================================================
+# ==========================================
 # API DEXSCREENER
-# =====================================================
+# ==========================================
 
 def get_json(url):
+
     try:
-        response = session.get(url, timeout=15)
+        response = session.get(
+            url,
+            timeout=15
+        )
+
         response.raise_for_status()
+
         return response.json()
 
     except Exception as e:
-        log.warning("API error: %s", e)
+
+        log.warning(
+            "Errore API: %s",
+            e
+        )
+
         return None
 
 
+def safe_float(value, default=0.0):
+
+    try:
+        result = float(value or 0)
+
+        if not math.isfinite(result):
+            return default
+
+        return result
+
+    except (ValueError, TypeError):
+        return default
+
+
 def get_token_pair(address):
+
     data = get_json(
         f"{DEX_BASE}/token-pairs/v1/solana/{address}"
     )
@@ -213,17 +289,15 @@ def get_token_pair(address):
     pairs = []
 
     for pair in data:
+
         if pair.get("chainId") != "solana":
             continue
 
-        try:
-            liquidity = float(
-                (pair.get("liquidity") or {}).get("usd") or 0
-            )
-        except (ValueError, TypeError):
-            continue
+        liquidity = safe_float(
+            (pair.get("liquidity") or {}).get("usd")
+        )
 
-        if liquidity > 0:
+        if liquidity >= MIN_LIQUIDITY:
             pairs.append(pair)
 
     if not pairs:
@@ -231,13 +305,25 @@ def get_token_pair(address):
 
     return max(
         pairs,
-        key=lambda p: float(
-            (p.get("liquidity") or {}).get("usd") or 0
+        key=lambda p: safe_float(
+            (p.get("liquidity") or {}).get("usd")
         )
     )
-    # =====================================================
-# SCANSIONE CANALE TELEGRAM
-# =====================================================
+
+
+# ==========================================
+# FINE API
+# ==========================================
+# ==========================================
+# SCANNER TELEGRAM AVANZATO
+# ==========================================
+
+SOLANA_ADDRESS_PATTERN = re.compile(
+    r"(?<![1-9A-HJ-NP-Za-km-z])"
+    r"[1-9A-HJ-NP-Za-km-z]{32,44}"
+    r"(?![1-9A-HJ-NP-Za-km-z])"
+)
+
 
 class TelegramParser(HTMLParser):
 
@@ -246,65 +332,101 @@ class TelegramParser(HTMLParser):
         self.addresses = set()
 
     def handle_starttag(self, tag, attrs):
-        if tag != "a":
-            return
 
         attrs = dict(attrs)
+
         href = attrs.get("href", "")
 
         if "start=" in href:
-            value = unquote(href.split("start=", 1)[1])
-            value = value.split("&", 1)[0]
 
-            if re.fullmatch(r"[1-9A-HJ-NP-Za-km-z]{32,44}", value):
+            value = unquote(
+                href.split("start=", 1)[1]
+            ).split("&", 1)[0]
+
+            if SOLANA_ADDRESS_PATTERN.fullmatch(value):
                 self.addresses.add(value)
+
+    def handle_data(self, data):
+
+        found = SOLANA_ADDRESS_PATTERN.findall(data)
+
+        for address in found:
+            self.addresses.add(address)
 
 
 def scan_telegram_channel():
+
     try:
+
         response = session.get(
             CHANNEL_URL,
             timeout=20
         )
+
         response.raise_for_status()
 
         parser = TelegramParser()
+
         parser.feed(response.text)
 
-        addresses = parser.addresses
+        addresses = set(parser.addresses)
+
+        # Ricerca supplementare nell'HTML completo
+        found = SOLANA_ADDRESS_PATTERN.findall(
+            html.unescape(response.text)
+        )
+
+        addresses.update(found)
 
         log.info(
-            "Telegram: trovati %s indirizzi",
+            "FEDE AI Telegram: %s indirizzi trovati",
             len(addresses)
         )
 
         return addresses
 
     except Exception as e:
+
         log.warning(
-            "Errore scansione Telegram: %s",
+            "Errore scanner Telegram: %s",
             e
         )
+
         return set()
-        # =====================================================
-# SCOPERTA NUOVI TOKEN
-# =====================================================
+
+
+# ==========================================
+# FINE SCANNER TELEGRAM
+# ==========================================
+# ==========================================
+# SCOPERTA TOKEN SOLANA
+# ==========================================
+
+telegram_candidates = set()
+
 
 def discover_tokens():
 
+    global telegram_candidates
+
     addresses = set()
 
-    # Token segnalati dal canale Telegram
-    addresses.update(scan_telegram_channel())
+    # Token dal canale Telegram
+    telegram_candidates = scan_telegram_channel()
 
-    # Ultimi token pubblicati su DexScreener
+    addresses.update(telegram_candidates)
+
+    # Ultimi token DexScreener
     profiles = get_json(
         f"{DEX_BASE}/token-profiles/latest/v1"
     )
 
     if isinstance(profiles, list):
+
         for item in profiles:
+
             if item.get("chainId") == "solana":
+
                 address = item.get("tokenAddress")
 
                 if address:
@@ -316,32 +438,27 @@ def discover_tokens():
     )
 
     if isinstance(boosts, list):
+
         for item in boosts:
+
             if item.get("chainId") == "solana":
+
                 address = item.get("tokenAddress")
 
                 if address:
                     addresses.add(address)
 
     log.info(
-        "Totale token scoperti: %s",
+        "FEDE AI: %s token scoperti",
         len(addresses)
     )
 
     return addresses
 
 
-# =====================================================
-# ANALISI DATI DI MERCATO
-# =====================================================
-
-def safe_float(value, default=0.0):
-
-    try:
-        return float(value or 0)
-    except (ValueError, TypeError):
-        return default
-
+# ==========================================
+# ANALISI AVANZATA DEI TOKEN
+# ==========================================
 
 def analyze_pair(address):
 
@@ -358,9 +475,14 @@ def analyze_pair(address):
         pair.get("marketCap")
     )
 
+    if market_cap <= 0:
+        market_cap = safe_float(pair.get("fdv"))
+
     volume = pair.get("volume") or {}
+
     volume_5m = safe_float(volume.get("m5"))
     volume_1h = safe_float(volume.get("h1"))
+    volume_24h = safe_float(volume.get("h24"))
 
     txns = pair.get("txns") or {}
     txns_5m = txns.get("m5") or {}
@@ -369,14 +491,17 @@ def analyze_pair(address):
     sells = safe_float(txns_5m.get("sells"))
 
     price_change = pair.get("priceChange") or {}
+
     change_5m = safe_float(price_change.get("m5"))
     change_1h = safe_float(price_change.get("h1"))
+    change_24h = safe_float(price_change.get("h24"))
 
     price = safe_float(pair.get("priceUsd"))
 
-    if price <= 0:
+    if price <= 0 or market_cap <= 0:
         return None
 
+    # Filtri di base
     if not MIN_MARKET_CAP <= market_cap <= MAX_MARKET_CAP:
         return None
 
@@ -386,121 +511,217 @@ def analyze_pair(address):
     if volume_5m < MIN_VOLUME_5M:
         return None
 
-    if buys + sells < 3:
+    if buys < MIN_BUYS_5M:
         return None
+
+    total_transactions = buys + sells
+
+    if total_transactions < 5:
+        return None
+
+    buy_ratio = buys / total_transactions
+
+    # Scarta squilibri estremi che possono indicare
+    # dati anomali o attività poco naturale.
+    if buy_ratio > MAX_BUY_RATIO:
+        return None
+
+    liquidity_mc_ratio = liquidity / market_cap
+
+    if liquidity_mc_ratio < MIN_LIQUIDITY_MC_RATIO:
+        return None
+
+    # Età della coppia
+    created = safe_float(pair.get("pairCreatedAt"))
+    age_minutes = None
+
+    if created > 0:
+
+        age_minutes = max(
+            0,
+            (time.time() * 1000 - created) / 60000
+        )
+
+    # ======================================
+    # PUNTEGGIO DA 0 A 100
+    # ======================================
 
     score = 0
 
     # Liquidità
-    if liquidity >= 10_000:
+    if liquidity >= 50_000:
         score += 15
-    elif liquidity >= 5_000:
-        score += 10
-
-    # Volume
-    if volume_5m >= 5_000:
-        score += 20
-    elif volume_5m >= 2_000:
-        score += 15
+    elif liquidity >= 20_000:
+        score += 13
+    elif liquidity >= 10_000:
+        score += 11
     else:
         score += 8
 
-    # Pressione acquisti
-    buy_ratio = buys / max(buys + sells, 1)
-
-    if buy_ratio >= 0.70:
-        score += 20
-    elif buy_ratio >= 0.60:
+    # Volume recente
+    if volume_5m >= 10_000:
         score += 15
-    elif buy_ratio >= 0.50:
+    elif volume_5m >= 5_000:
+        score += 12
+    elif volume_5m >= 2_000:
+        score += 9
+    else:
+        score += 6
+
+    # Pressione acquisti
+    if 0.60 <= buy_ratio <= 0.85:
+        score += 15
+    elif 0.52 <= buy_ratio < 0.60:
+        score += 11
+    elif 0.85 < buy_ratio <= MAX_BUY_RATIO:
         score += 8
+    else:
+        score += 4
 
     # Momentum
     if change_5m > 0 and change_1h > 0:
         score += 15
-    elif change_5m > 0:
+    elif change_5m > 0 or change_1h > 0:
         score += 8
 
     # Rapporto volume/liquidità
     volume_ratio = volume_1h / max(liquidity, 1)
 
-    if volume_ratio >= 2:
+    if 1 <= volume_ratio <= 5:
         score += 10
-    elif volume_ratio >= 1:
+    elif volume_ratio > 5:
         score += 6
+    elif volume_ratio >= 0.5:
+        score += 7
 
-    # Bonus per market cap iniziale
-    if market_cap <= 100_000:
+    # Market cap iniziale
+    if market_cap <= 50_000:
         score += 10
+    elif market_cap <= 100_000:
+        score += 8
     elif market_cap <= 300_000:
         score += 6
+    elif market_cap <= 1_000_000:
+        score += 3
 
-    # Bonus segnalazione Telegram
-    if address in latest_candidates:
-        score += 5
+    # Rapporto liquidità / market cap
+    if liquidity_mc_ratio >= 0.15:
+        score += 10
+    elif liquidity_mc_ratio >= 0.08:
+        score += 7
+    else:
+        score += 4
+
+    # Età: preferisce coppie non troppo vecchie,
+    # ma evita di premiare eccessivamente quelle appena create.
+    if age_minutes is not None:
+
+        if 10 <= age_minutes <= 360:
+            score += 10
+        elif age_minutes < 10:
+            score += 4
+        elif age_minutes <= 1440:
+            score += 7
+        else:
+            score += 3
+
+    # Penalità per rialzi estremi già avvenuti
+    if change_5m > 50:
+        score -= 15
+
+    if change_1h > 150:
+        score -= 15
+
+    # Bonus provenienza dal canale Telegram
+    if address in telegram_candidates:
+        score += 3
+
+    score = max(0, min(100, score))
 
     return {
         "address": address,
-        "symbol": pair.get("baseToken", {}).get("symbol", "???"),
-        "name": pair.get("baseToken", {}).get("name", "Unknown"),
+        "symbol": (pair.get("baseToken") or {}).get("symbol", "???"),
+        "name": (pair.get("baseToken") or {}).get("name", "Unknown"),
         "price": price,
         "market_cap": market_cap,
         "liquidity": liquidity,
         "volume_5m": volume_5m,
         "volume_1h": volume_1h,
+        "volume_24h": volume_24h,
         "buys": int(buys),
         "sells": int(sells),
         "buy_ratio": buy_ratio,
         "change_5m": change_5m,
         "change_1h": change_1h,
+        "change_24h": change_24h,
+        "liquidity_mc_ratio": liquidity_mc_ratio,
+        "age_minutes": age_minutes,
         "score": score,
-        "url": pair.get("url", "")
+        "url": pair.get("url", ""),
+        "image": (pair.get("info") or {}).get("imageUrl", "")
     }
-    # =====================================================
+
+
+# ==========================================
+# FINE ANALISI TOKEN
+# ==========================================
+# ==========================================
+# EVENTI PER NOTIFICHE TELEGRAM
+# ==========================================
+
+pending_events = []
+
+
+# ==========================================
 # ACQUISTO PAPER
-# =====================================================
+# ==========================================
 
 def paper_buy(token):
 
     address = token["address"]
-
-    if any(p[0] == address for p in get_positions()):
-        return False
-
-    balance = get_balance()
-
-    if balance < TRADE_AMOUNT:
-        return False
-
-    price = float(token["price"])
+    price = safe_float(token.get("price"))
 
     if price <= 0:
         return False
 
-    quantity = (
-        TRADE_AMOUNT * (1 - FEE_RATE)
-    ) / price
-
-    now = datetime.now(timezone.utc).isoformat()
-
     with db() as con:
 
+        balance_row = con.execute(
+            "SELECT balance FROM account WHERE id=1"
+        ).fetchone()
+
+        if not balance_row:
+            return False
+
+        balance = float(balance_row[0])
+
+        if balance < TRADE_AMOUNT:
+            return False
+
+        existing = con.execute(
+            "SELECT address FROM positions WHERE address=?",
+            (address,)
+        ).fetchone()
+
+        if existing:
+            return False
+
+        quantity = (
+            TRADE_AMOUNT * (1 - FEE_RATE)
+        ) / price
+
+        now = datetime.now(timezone.utc).isoformat()
+
         con.execute(
-            """
-            UPDATE account
-            SET balance = balance - ?
-            WHERE id = 1
-            """,
+            "UPDATE account SET balance=balance-? WHERE id=1",
             (TRADE_AMOUNT,)
         )
 
         con.execute(
             """
             INSERT INTO positions
-            (
-                address, symbol, name, entry,
-                quantity, invested, highest, opened
-            )
+            (address, symbol, name, entry, quantity,
+             invested, highest, opened)
             VALUES (?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
@@ -530,8 +751,20 @@ def paper_buy(token):
             )
         )
 
+    pending_events.append({
+        "side": "BUY",
+        "symbol": token["symbol"],
+        "name": token["name"],
+        "address": address,
+        "price": price,
+        "amount": TRADE_AMOUNT,
+        "score": token["score"],
+        "url": token.get("url", ""),
+        "image": token.get("image", "")
+    })
+
     log.info(
-        "PAPER BUY %s | score %s",
+        "PAPER BUY %s | Score %s",
         token["symbol"],
         token["score"]
     )
@@ -539,9 +772,9 @@ def paper_buy(token):
     return True
 
 
-# =====================================================
-# AGGIORNAMENTO MASSIMO PREZZO
-# =====================================================
+# ==========================================
+# AGGIORNAMENTO PREZZO MASSIMO
+# ==========================================
 
 def update_highest(address, price):
 
@@ -557,29 +790,37 @@ def update_highest(address, price):
         )
 
 
-# =====================================================
+# ==========================================
 # VENDITA PAPER
-# =====================================================
+# ==========================================
 
 def paper_sell(position, price, reason):
 
     address = position[0]
     symbol = position[1]
-    quantity = float(position[4])
-    invested = float(position[5])
+    quantity = safe_float(position[4])
+    invested = safe_float(position[5])
+
+    price = safe_float(price)
 
     if price <= 0 or quantity <= 0:
         return False
 
-    proceeds = (
-        quantity * price * (1 - FEE_RATE)
-    )
+    proceeds = quantity * price * (1 - FEE_RATE)
 
     pnl = proceeds - invested
 
     now = datetime.now(timezone.utc).isoformat()
 
     with db() as con:
+
+        current = con.execute(
+            "SELECT address FROM positions WHERE address=?",
+            (address,)
+        ).fetchone()
+
+        if not current:
+            return False
 
         con.execute(
             """
@@ -591,10 +832,7 @@ def paper_sell(position, price, reason):
         )
 
         con.execute(
-            """
-            DELETE FROM positions
-            WHERE address = ?
-            """,
+            "DELETE FROM positions WHERE address=?",
             (address,)
         )
 
@@ -614,6 +852,16 @@ def paper_sell(position, price, reason):
             )
         )
 
+    pending_events.append({
+        "side": "SELL",
+        "symbol": symbol,
+        "address": address,
+        "price": price,
+        "proceeds": proceeds,
+        "pnl": pnl,
+        "reason": reason
+    })
+
     log.info(
         "PAPER SELL %s | PNL %.4f | %s",
         symbol,
@@ -622,9 +870,14 @@ def paper_sell(position, price, reason):
     )
 
     return True
-    # =====================================================
-# GESTIONE INTELLIGENTE DELLE POSIZIONI
-# =====================================================
+
+
+# ==========================================
+# FINE MOTORE PAPER
+# ==========================================
+# ==========================================
+# GESTIONE AVANZATA DELLE POSIZIONI
+# ==========================================
 
 def manage_positions():
 
@@ -633,9 +886,12 @@ def manage_positions():
     for position in positions:
 
         address = position[0]
-        entry = float(position[3])
-        highest = float(position[6])
+        entry = safe_float(position[3])
+        highest = safe_float(position[6])
         opened = position[7]
+
+        if entry <= 0:
+            continue
 
         pair = get_token_pair(address)
 
@@ -644,68 +900,128 @@ def manage_positions():
 
         price = safe_float(pair.get("priceUsd"))
 
-        if price <= 0 or entry <= 0:
+        if price <= 0:
             continue
 
+        # Salva lo storico dei prezzi
         save_snapshot(address, price)
 
+        # Aggiorna il massimo raggiunto
         update_highest(address, price)
 
         highest = max(highest, price)
 
-        pnl_percent = (price - entry) / entry
+        pnl_percent = (price - entry) / entry * 100
+        peak_percent = (highest - entry) / entry * 100
 
-        peak_percent = (highest - entry) / entry
+        # ----------------------------------
+        # STOP LOSS DI PROTEZIONE
+        # ----------------------------------
 
-        # STOP LOSS: limita le perdite
-        if pnl_percent <= -STOP_LOSS:
+        if pnl_percent <= -STOP_LOSS * 100:
+
             paper_sell(
                 position,
                 price,
                 "STOP LOSS"
             )
+
             continue
 
-        # TRAILING STOP: protegge i guadagni
-        if peak_percent >= TRAILING_ACTIVATION:
+        # ----------------------------------
+        # TRAILING STOP DINAMICO
+        # ----------------------------------
+
+        if peak_percent >= 15:
+
+            if peak_percent >= 100:
+                trailing_distance = 0.06
+
+            elif peak_percent >= 50:
+                trailing_distance = 0.08
+
+            else:
+                trailing_distance = TRAILING_DISTANCE
 
             trailing_price = (
-                highest * (1 - TRAILING_DISTANCE)
+                highest * (1 - trailing_distance)
             )
 
             if price <= trailing_price:
+
                 paper_sell(
                     position,
                     price,
-                    "TRAILING STOP"
+                    "TRAILING STOP DINAMICO"
                 )
+
                 continue
 
-        # TIME STOP: chiude posizioni deboli
+        # ----------------------------------
+        # CONTROLLO MOMENTUM
+        # ----------------------------------
+
+        price_change = pair.get("priceChange") or {}
+
+        change_5m = safe_float(
+            price_change.get("m5")
+        )
+
+        change_1h = safe_float(
+            price_change.get("h1")
+        )
+
+        # ----------------------------------
+        # TIME STOP
+        # ----------------------------------
+
         try:
+
             opened_at = datetime.fromisoformat(opened)
+
+            if opened_at.tzinfo is None:
+                opened_at = opened_at.replace(
+                    tzinfo=timezone.utc
+                )
 
             age_hours = (
                 datetime.now(timezone.utc) - opened_at
             ).total_seconds() / 3600
 
         except Exception:
+
             age_hours = 0
 
-        if (
-            age_hours >= TIME_STOP_HOURS
-            and pnl_percent <= TIME_STOP_MIN_PNL / 100
-        ):
-            paper_sell(
-                position,
-                price,
-                "TIME STOP"
-            )
+        if age_hours >= TIME_STOP_HOURS:
+
+            if pnl_percent <= TIME_STOP_MIN_PNL:
+
+                paper_sell(
+                    position,
+                    price,
+                    "TIME STOP"
+                )
+
+                continue
+
+            # Se la posizione è debole e perde momentum
+            if (
+                pnl_percent < 5
+                and change_5m < 0
+                and change_1h < 0
+                and age_hours >= TIME_STOP_HOURS * 2
+            ):
+
+                paper_sell(
+                    position,
+                    price,
+                    "MOMENTUM DEBOLE"
+                )
 
 
-# =====================================================
-# SCELTA DEI MIGLIORI TOKEN
-# =====================================================
+# ==========================================
+# CLASSIFICA DEI MIGLIORI TOKEN
+# ==========================================
 
 def rank_candidates(addresses):
 
@@ -713,15 +1029,25 @@ def rank_candidates(addresses):
 
     for address in addresses:
 
-        token = analyze_pair(address)
+        try:
 
-        if not token:
-            continue
+            token = analyze_pair(address)
 
-        if token["score"] < MIN_SCORE:
-            continue
+            if not token:
+                continue
 
-        candidates.append(token)
+            if token["score"] < MIN_SCORE:
+                continue
+
+            candidates.append(token)
+
+        except Exception as e:
+
+            log.warning(
+                "Analisi fallita %s: %s",
+                address,
+                e
+            )
 
     candidates.sort(
         key=lambda item: (
@@ -735,69 +1061,178 @@ def rank_candidates(addresses):
     return candidates
 
 
-# =====================================================
-# SCANSIONE COMPLETA
-# =====================================================
+# ==========================================
+# FINE GESTIONE POSIZIONI
+# ==========================================
+# ==========================================
+# NOTIFICHE TELEGRAM FEDE AI
+# ==========================================
+
+async def send_event_notifications(context):
+
+    global pending_events
+
+    if not ADMIN_USER_ID:
+        return
+
+    events = list(pending_events)
+    pending_events.clear()
+
+    for event in events:
+
+        side = event["side"]
+        symbol = html.escape(str(event["symbol"]))
+        address = event["address"]
+
+        if side == "BUY":
+
+            message = (
+                "🟢 <b>FEDE AI — NUOVO ACQUISTO PAPER</b>\n\n"
+                f"🪙 Moneta: <b>{symbol}</b>\n"
+                f"💵 Importo: ${event['amount']:.2f}\n"
+                f"📈 Prezzo: ${event['price']:.10f}\n"
+                f"🧠 Score: {event['score']}/100\n"
+                f"📍 Indirizzo: <code>{address}</code>\n\n"
+                f"🔗 <a href=\"{html.escape(event.get('url', ''))}\">Apri DexScreener</a>\n\n"
+                "Modalità: PAPER"
+            )
+
+        else:
+
+            pnl = event["pnl"]
+
+            result = "🟢 PROFITTO" if pnl >= 0 else "🔴 PERDITA"
+
+            message = (
+                "🔔 <b>FEDE AI — VENDITA PAPER</b>\n\n"
+                f"🪙 Moneta: <b>{symbol}</b>\n"
+                f"💵 Prezzo vendita: ${event['price']:.10f}\n"
+                f"💰 Incasso: ${event['proceeds']:.4f}\n"
+                f"{result}: <b>${pnl:+.4f}</b>\n"
+                f"📋 Motivo: {html.escape(event['reason'])}\n\n"
+                "Modalità: PAPER"
+            )
+
+        try:
+
+            image_url = event.get("image", "")
+
+            if side == "BUY" and image_url:
+
+                try:
+                    await context.bot.send_photo(
+                        chat_id=int(ADMIN_USER_ID),
+                        photo=image_url,
+                        caption=message,
+                        parse_mode="HTML"
+                    )
+
+                except Exception:
+
+                    await context.bot.send_message(
+                        chat_id=int(ADMIN_USER_ID),
+                        text=message,
+                        parse_mode="HTML",
+                        disable_web_page_preview=True
+                    )
+
+            else:
+
+                await context.bot.send_message(
+                    chat_id=int(ADMIN_USER_ID),
+                    text=message,
+                    parse_mode="HTML",
+                    disable_web_page_preview=True
+                )
+
+        except Exception as e:
+
+            log.error(
+                "Errore invio notifica Telegram: %s",
+                e
+            )
+
+            pending_events.append(event)
+
+
+# ==========================================
+# FINE NOTIFICHE
+# ==========================================
+# ==========================================
+# SCANSIONE INTELLIGENTE FEDE AI
+# ==========================================
 
 async def run_scan(context=None):
 
     global latest_candidates
 
     if scan_lock.locked():
+        log.info("Scansione già in corso.")
         return
 
     async with scan_lock:
 
-        log.info("Avvio scansione FEDE AI")
-
         try:
+            log.info("Avvio scansione FEDE AI")
+
             addresses = await asyncio.to_thread(
                 discover_tokens
             )
 
-            latest_candidates = {
-                address: True
-                for address in addresses
-            }
+            latest_candidates = {}
 
             candidates = await asyncio.to_thread(
                 rank_candidates,
                 addresses
             )
 
+            for token in candidates:
+                latest_candidates[token["address"]] = token
+
             await asyncio.to_thread(
                 manage_positions
             )
 
+            bought = 0
+
             for token in candidates:
 
-                if token["address"] in {
-                    p[0] for p in get_positions()
-                }:
-                    continue
-
-                bought = await asyncio.to_thread(
+                if await asyncio.to_thread(
                     paper_buy,
                     token
-                )
+                ):
+                    bought += 1
 
-                if bought:
-                    log.info(
-                        "Nuovo acquisto PAPER: %s | Score: %s",
-                        token["symbol"],
-                        token["score"]
-                    )
+            if context is not None:
+                await send_event_notifications(context)
 
             log.info(
-                "Scansione terminata: %s candidati validi",
-                len(candidates)
+                "Scansione completata: %s monete analizzate, %s candidate, %s acquisti.",
+                len(addresses),
+                len(candidates),
+                bought
             )
 
-        except Exception:
-            log.exception("Errore durante la scansione")
-            # =====================================================
-# COMANDO START E HELP
-# =====================================================
+        except Exception as e:
+
+            log.exception("Errore durante la scansione: %s", e)
+
+            if context is not None:
+                try:
+                    await context.bot.send_message(
+                        chat_id=int(ADMIN_USER_ID),
+                        text="⚠️ FEDE AI: errore durante la scansione. Controlla i log GitHub Actions."
+                    )
+                except Exception:
+                    pass
+
+
+# ==========================================
+# FINE SCANSIONE
+# ==========================================
+# ==========================================
+# COMANDI TELEGRAM
+# ==========================================
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
@@ -806,31 +1241,25 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
 
     await update.message.reply_text(
-        "🟢 FEDE AI ULTIMATE\n\n"
-        "Bot attivo in modalità PAPER.\n"
-        "Il capitale è virtuale.\n\n"
-        "Comandi disponibili:\n"
+        "🤖 FEDE AI — TRADING BOT\n\n"
+        "Modalità: PAPER\n"
+        "Capitale iniziale: $10\n\n"
+        "COMANDI DISPONIBILI:\n\n"
         "/status - Stato del bot\n"
-        "/balance - Saldo e capitale\n"
+        "/balance - Saldo disponibile\n"
         "/portfolio - Posizioni aperte\n"
-        "/stats - Risultati operazioni\n"
-        "/market - Migliori candidati\n"
-        "/scan - Avvia scansione"
+        "/stats - Statistiche trading\n"
+        "/grafico - Grafico risultati\n"
+        "/market - Migliori candidate\n"
+        "/scan - Scansione manuale\n"
+        "/help - Aiuto"
     )
 
 
 async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
-    if not authorized(update):
-        await deny(update)
-        return
-
     await start(update, context)
 
-
-# =====================================================
-# STATO DEL BOT
-# =====================================================
 
 async def status(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
@@ -839,22 +1268,17 @@ async def status(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
 
     positions = get_positions()
+    balance = get_balance()
 
     await update.message.reply_text(
-        "🟢 FEDE AI — STATUS\n\n"
-        f"Saldo: ${get_balance():.2f}\n"
-        f"Posizioni aperte: {len(positions)}\n"
-        f"Trade size: ${TRADE_AMOUNT:.2f}\n"
-        f"Market cap minimo: ${MIN_MARKET_CAP:,}\n"
-        f"Market cap massimo: ${MAX_MARKET_CAP:,}\n"
-        f"Score minimo: {MIN_SCORE}/100\n"
-        "Modalità: PAPER"
+        "🤖 FEDE AI — STATUS\n\n"
+        "🟢 Bot operativo\n"
+        "🧪 Modalità PAPER\n"
+        f"💰 Saldo: ${balance:.2f}\n"
+        f"📊 Posizioni aperte: {len(positions)}\n"
+        f"🔎 Candidate selezionate: {len(latest_candidates)}"
     )
 
-
-# =====================================================
-# SALDO
-# =====================================================
 
 async def balance(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
@@ -863,23 +1287,16 @@ async def balance(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
 
     positions = get_positions()
-
-    invested = sum(
-        float(position[5])
-        for position in positions
-    )
+    invested = sum(float(p[5]) for p in positions)
 
     await update.message.reply_text(
         "💰 CONTO PAPER\n\n"
         f"Saldo disponibile: ${get_balance():.2f}\n"
         f"Capitale investito: ${invested:.2f}\n"
-        f"Numero posizioni: {len(positions)}"
+        f"Valore iniziale: ${START_BALANCE:.2f}\n"
+        f"Posizioni aperte: {len(positions)}"
     )
 
-
-# =====================================================
-# PORTAFOGLIO
-# =====================================================
 
 async def portfolio(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
@@ -895,23 +1312,42 @@ async def portfolio(update: Update, context: ContextTypes.DEFAULT_TYPE):
         )
         return
 
-    lines = ["📊 PORTAFOGLIO FEDE AI\n"]
+    lines = ["📊 FEDE AI — PORTAFOGLIO\n"]
 
-    for position in positions:
+    for p in positions:
+
+        address = p[0]
+        symbol = html.escape(str(p[1]))
+        entry = safe_float(p[3])
+        invested = safe_float(p[5])
+
+        pair = await asyncio.to_thread(
+            get_token_pair,
+            address
+        )
+
+        price = safe_float(
+            pair.get("priceUsd")
+        ) if pair else 0
+
+        if entry > 0 and price > 0:
+            pnl = ((price - entry) / entry) * 100
+            result = f"{pnl:+.2f}%"
+        else:
+            result = "Prezzo non disponibile"
 
         lines.append(
-            f"🪙 {position[1]}\n"
-            f"Nome: {position[2]}\n"
-            f"Prezzo entrata: ${position[3]:.8f}\n"
-            f"Investito: ${position[5]:.2f}\n"
+            f"🪙 <b>{symbol}</b>\n"
+            f"Investito: ${invested:.2f}\n"
+            f"Prezzo entrata: ${entry:.10f}\n"
+            f"Risultato: {result}\n"
         )
 
     await update.message.reply_text(
-        "\n".join(lines)
+        "\n".join(lines),
+        parse_mode="HTML"
     )
-    # =====================================================
-# STATISTICHE
-# =====================================================
+
 
 async def stats(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
@@ -921,24 +1357,22 @@ async def stats(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     with db() as con:
 
-        trades = con.execute(
+        row = con.execute(
             """
-            SELECT COUNT(*), SUM(pnl)
+            SELECT
+                COUNT(*),
+                SUM(CASE WHEN pnl > 0 THEN 1 ELSE 0 END),
+                SUM(CASE WHEN pnl <= 0 THEN 1 ELSE 0 END),
+                COALESCE(SUM(pnl), 0)
             FROM trades
             WHERE side = 'SELL'
             """
         ).fetchone()
 
-        wins = con.execute(
-            """
-            SELECT COUNT(*)
-            FROM trades
-            WHERE side = 'SELL' AND pnl > 0
-            """
-        ).fetchone()[0]
-
-    total = trades[0] or 0
-    pnl = trades[1] or 0
+    total = row[0] or 0
+    wins = row[1] or 0
+    losses = row[2] or 0
+    pnl = row[3] or 0
 
     win_rate = (
         wins / total * 100
@@ -947,17 +1381,15 @@ async def stats(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     await update.message.reply_text(
         "📈 FEDE AI — STATISTICHE\n\n"
-        f"Operazioni chiuse: {total}\n"
-        f"Operazioni in profitto: {wins}\n"
+        f"Vendite completate: {total}\n"
+        f"Trade positivi: {wins}\n"
+        f"Trade negativi: {losses}\n"
         f"Win rate: {win_rate:.1f}%\n"
-        f"Profitto/perdita realizzato: ${pnl:.2f}\n"
-        f"Saldo attuale: ${get_balance():.2f}"
+        f"Profitto/perdita realizzata: ${pnl:+.4f}\n"
+        f"Saldo disponibile: ${get_balance():.2f}\n\n"
+        "🧪 Risultati simulati PAPER."
     )
 
-
-# =====================================================
-# MIGLIORI OPPORTUNITÀ
-# =====================================================
 
 async def market(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
@@ -965,55 +1397,41 @@ async def market(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await deny(update)
         return
 
-    await update.message.reply_text(
-        "🔎 Analizzo il mercato, attendi..."
-    )
-
-    addresses = await asyncio.to_thread(
-        discover_tokens
-    )
-
-    global latest_candidates
-
-    latest_candidates = {
-        address: True
-        for address in addresses
-    }
-
-    candidates = await asyncio.to_thread(
-        rank_candidates,
-        addresses
-    )
+    candidates = sorted(
+        latest_candidates.values(),
+        key=lambda x: x["score"],
+        reverse=True
+    )[:10]
 
     if not candidates:
         await update.message.reply_text(
-            "Nessuna opportunità supera i filtri attuali."
+            "🔎 Nessuna candidata disponibile.\n"
+            "Prova /scan."
         )
         return
 
-    lines = ["🏆 MIGLIORI CANDIDATI FEDE AI\n"]
+    lines = ["🧠 FEDE AI — MIGLIORI CANDIDATE\n"]
 
-    for token in candidates[:10]:
+    for token in candidates:
+
+        symbol = html.escape(str(token["symbol"]))
 
         lines.append(
-            f"🪙 {token['symbol']} — Score {token['score']}/100\n"
+            f"🪙 <b>{symbol}</b>\n"
+            f"Score: {token['score']}/100\n"
             f"Market cap: ${token['market_cap']:,.0f}\n"
             f"Liquidità: ${token['liquidity']:,.0f}\n"
             f"Volume 5m: ${token['volume_5m']:,.0f}\n"
-            f"Acquisti/vendite: {token['buys']}/{token['sells']}\n"
-            f"Prezzo: ${token['price']:.8f}\n"
-            f"{token['url']}\n"
+            f"Acquisti: {token['buy_ratio'] * 100:.1f}%\n"
+            f"<a href=\"{html.escape(token['url'])}\">DexScreener</a>\n"
         )
 
     await update.message.reply_text(
         "\n".join(lines),
+        parse_mode="HTML",
         disable_web_page_preview=True
     )
 
-
-# =====================================================
-# SCANSIONE MANUALE
-# =====================================================
 
 async def scan_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
@@ -1022,86 +1440,111 @@ async def scan_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
 
     await update.message.reply_text(
-        "🔄 Scansione FEDE AI avviata..."
+        "🔎 FEDE AI: avvio scansione..."
     )
 
     await run_scan(context)
 
     await update.message.reply_text(
-        "✅ Scansione terminata. Controlla /market e /portfolio."
+        "✅ Scansione terminata. Usa /market per vedere le candidate."
     )
-    # =====================================================
-# AVVIO FEDE AI ULTIMATE
-# =====================================================
+
+
+# ==========================================
+# GRAFICO RISULTATI
+# ==========================================
+
+async def grafico(update: Update, context: ContextTypes.DEFAULT_TYPE):
+
+    if not authorized(update):
+        await deny(update)
+        return
+
+    with db() as con:
+
+        rows = con.execute(
+            """
+            SELECT timestamp, pnl
+            FROM trades
+            WHERE side = 'SELL'
+            ORDER BY id ASC
+            """
+        ).fetchall()
+
+    if not rows:
+        await update.message.reply_text(
+            "📊 Non ci sono ancora vendite sufficienti per creare il grafico."
+        )
+        return
+
+    cumulative = []
+    total = 0
+
+    for row in rows:
+        total += safe_float(row[1])
+        cumulative.append(total)
+
+    plt.figure(figsize=(9, 5))
+    plt.plot(range(1, len(cumulative) + 1), cumulative)
+    plt.axhline(0)
+    plt.title("FEDE AI — Profitto/Perdita PAPER")
+    plt.xlabel("Vendite")
+    plt.ylabel("Profitto / Perdita ($)")
+    plt.grid(True)
+
+    buffer = BytesIO()
+
+    plt.tight_layout()
+    plt.savefig(buffer, format="png")
+    plt.close()
+
+    buffer.seek(0)
+
+    await update.message.reply_photo(
+        photo=buffer,
+        caption=f"📈 Risultato realizzato: ${total:+.4f}"
+    )
+
+
+# ==========================================
+# AVVIO BOT
+# ==========================================
 
 def main():
 
     if not BOT_TOKEN:
-        raise RuntimeError(
-            "BOT_TOKEN mancante nelle variabili GitHub."
-        )
+        raise RuntimeError("BOT_TOKEN mancante.")
 
     if not ADMIN_USER_ID:
-        raise RuntimeError(
-            "ADMIN_USER_ID mancante nelle variabili GitHub."
-        )
+        raise RuntimeError("ADMIN_USER_ID mancante.")
 
     init_db()
 
-    application = (
+    app = (
         Application.builder()
         .token(BOT_TOKEN)
         .build()
     )
 
-    # Comandi Telegram
-    application.add_handler(
-        CommandHandler("start", start)
-    )
+    app.add_handler(CommandHandler("start", start))
+    app.add_handler(CommandHandler("help", help_command))
+    app.add_handler(CommandHandler("status", status))
+    app.add_handler(CommandHandler("balance", balance))
+    app.add_handler(CommandHandler("portfolio", portfolio))
+    app.add_handler(CommandHandler("stats", stats))
+    app.add_handler(CommandHandler("market", market))
+    app.add_handler(CommandHandler("scan", scan_command))
+    app.add_handler(CommandHandler("grafico", grafico))
 
-    application.add_handler(
-        CommandHandler("help", help_command)
-    )
-
-    application.add_handler(
-        CommandHandler("status", status)
-    )
-
-    application.add_handler(
-        CommandHandler("balance", balance)
-    )
-
-    application.add_handler(
-        CommandHandler("portfolio", portfolio)
-    )
-
-    application.add_handler(
-        CommandHandler("stats", stats)
-    )
-
-    application.add_handler(
-        CommandHandler("market", market)
-    )
-
-    application.add_handler(
-        CommandHandler("scan", scan_command)
-    )
-
-    # Scansione automatica ogni 60 secondi
-    if application.job_queue is None:
-        raise RuntimeError(
-            "JobQueue mancante. Installa python-telegram-bot[job-queue]."
-        )
-
-    application.job_queue.run_repeating(
+    app.job_queue.run_repeating(
         run_scan,
         interval=SCAN_INTERVAL,
         first=10
     )
 
-    log.info("FEDE AI ULTIMATE avviato.")
+    log.info("FEDE AI avviato in modalità PAPER.")
 
-    application.run_polling()
+    app.run_polling()
 
 
 if __name__ == "__main__":
