@@ -1,3 +1,4 @@
+
 import os
 import re
 import time
@@ -16,16 +17,11 @@ import matplotlib.pyplot as plt
 
 from datetime import datetime, timezone, timedelta
 from html.parser import HTMLParser
-from urllib.parse import unquote, urlencode
+from urllib.parse import unquote
 from io import BytesIO
 
-from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
-from telegram.ext import (
-    Application,
-    CommandHandler,
-    CallbackQueryHandler,
-    ContextTypes,
-)
+from telegram import Update
+from telegram.ext import Application, CommandHandler, ContextTypes
 
 # ==========================================
 # FEDE AI ULTIMATE — ADVANCED PAPER SYSTEM
@@ -41,43 +37,52 @@ DEX_BASE = "https://api.dexscreener.com"
 
 START_BALANCE = 10.00
 TRADE_AMOUNT = 0.50
-FEE_RATE = 0.01  # Commissione swap simulata: 1% in acquisto e 1% in vendita.
-PAPER_SLIPPAGE_RATE = 0.005  # Slippage stimato: 0,5% per lato.
-SOL_NETWORK_FEE = 0.000005  # SOL per transazione simulata.
-SOL_PRIORITY_FEE = 0.00005  # SOL per transazione simulata.
+
+# Costi stimati e configurabili.
+# Le commissioni effettive dipendono dal DEX e dal pool.
+FEE_RATE = float(os.getenv("SWAP_FEE_RATE", "0.003"))
+PAPER_SLIPPAGE_RATE = float(os.getenv("PAPER_SLIPPAGE_RATE", "0.005"))
+
+# Fee base Solana: 5.000 lamports per firma.
+SOL_NETWORK_FEE = 0.000005
+SOL_PRIORITY_FEE = float(os.getenv("SOL_PRIORITY_FEE_SOL", "0"))
+
 SOL_PRICE_CACHE_SECONDS = 60
 _sol_price_cache = {"price": 0.0, "updated": 0.0}
 
 SCAN_INTERVAL = 60
 TOP_TRADES_INTERVAL = 3600
-PHANTOM_CONNECT_URL = os.getenv("PHANTOM_CONNECT_URL", "").strip()
 
+# Filtri d'ingresso più selettivi.
 MIN_MARKET_CAP = 15_000
 MAX_MARKET_CAP = 5_000_000
+MIN_LIQUIDITY = 8_000
+MIN_VOLUME_5M = 1_000
+MIN_BUYS_5M = 5
+MAX_BUY_RATIO = 0.90
+MIN_LIQUIDITY_MC_RATIO = 0.04
+MIN_SCORE = 82
 
-MIN_LIQUIDITY = 5_000
-MIN_VOLUME_5M = 500
+# Limiti operativi.
+MAX_OPEN_POSITIONS = 5
+MAX_BUYS_PER_SCAN = 1
+REBUY_COOLDOWN_HOURS = 6
 
-MIN_SCORE = 75
-
-# Gestione rischio
+# Gestione rischio.
 STOP_LOSS = 0.08
-TRAILING_ACTIVATION = 0.12
+TRAILING_ACTIVATION = 0.10
 TRAILING_DISTANCE = 0.08
 
+# Le percentuali sono applicate alla quantità residua:
+# 25% + 33,333% + 50% lasciano circa il 25% iniziale.
 TAKE_PROFIT_TARGETS = (
-    (8, 30),
-    (15, 42.857142857),
-    (25, 50)
+    (10, 25),
+    (20, 33.333333),
+    (35, 50)
 )
 
 TIME_STOP_HOURS = 4
 TIME_STOP_MIN_PNL = -5.0
-
-# Filtri aggiuntivi
-MIN_BUYS_5M = 3
-MAX_BUY_RATIO = 0.95
-MIN_LIQUIDITY_MC_RATIO = 0.03
 
 logging.basicConfig(
     level=logging.INFO,
@@ -87,17 +92,18 @@ logging.basicConfig(
 log = logging.getLogger("FEDE_AI")
 
 session = requests.Session()
-
 session.headers.update({
-    "User-Agent": "FEDE-AI-ULTIMATE/4.0"
+    "User-Agent": "FEDE-AI-ULTIMATE/5.0"
 })
 
 latest_candidates = {}
-
+telegram_candidates = set()
+pending_events = []
 scan_lock = asyncio.Lock()
 
+
 # ==========================================
-# DATABASE FEDE AI
+# DATABASE
 # ==========================================
 
 def db():
@@ -160,7 +166,6 @@ def init_db():
             )
         """)
 
-        # Nuove tabelle per raggruppare le vendite parziali nello stesso trade.
         con.execute("""
             CREATE TABLE IF NOT EXISTS trade_sessions (
                 session_id TEXT PRIMARY KEY,
@@ -175,47 +180,37 @@ def init_db():
             )
         """)
 
-        # Campi aggiunti senza eliminare o ricreare le tabelle esistenti.
-        position_columns = {r[1] for r in con.execute("PRAGMA table_info(positions)")}
+        position_columns = {
+            r[1] for r in con.execute("PRAGMA table_info(positions)")
+        }
+
         if "session_id" not in position_columns:
             con.execute("ALTER TABLE positions ADD COLUMN session_id TEXT")
 
-        trade_columns = {r[1] for r in con.execute("PRAGMA table_info(trades)")}
+        trade_columns = {
+            r[1] for r in con.execute("PRAGMA table_info(trades)")
+        }
+
         if "session_id" not in trade_columns:
             con.execute("ALTER TABLE trades ADD COLUMN session_id TEXT")
 
-        # Le posizioni già aperte vengono associate a una sessione, senza toccarne i valori.
         for address, symbol, opened, invested, session_id in con.execute(
             "SELECT address, symbol, opened, invested, session_id FROM positions"
         ).fetchall():
+
             if not session_id:
                 session_id = str(uuid.uuid4())
+
                 con.execute("""
                     INSERT OR IGNORE INTO trade_sessions
                     (session_id, address, symbol, opened, invested_total)
                     VALUES (?, ?, ?, ?, ?)
                 """, (session_id, address, symbol, opened, invested))
+
                 con.execute(
                     "UPDATE positions SET session_id=? WHERE address=?",
                     (session_id, address)
                 )
-
-        # Collegamenti Phantom: vengono salvati solo user ID e indirizzo pubblico.
-        con.execute("""
-            CREATE TABLE IF NOT EXISTS wallet_links (
-                user_id INTEGER PRIMARY KEY,
-                address TEXT NOT NULL,
-                connected_at TEXT NOT NULL
-            )
-        """)
-        con.execute("""
-            CREATE TABLE IF NOT EXISTS wallet_connect_tokens (
-                token TEXT PRIMARY KEY,
-                user_id INTEGER NOT NULL,
-                expires_at REAL NOT NULL,
-                used INTEGER NOT NULL DEFAULT 0
-            )
-        """)
 
         row = con.execute(
             "SELECT balance FROM account WHERE id=1"
@@ -252,8 +247,7 @@ def save_snapshot(address, price):
 
     with db() as con:
         con.execute("""
-            INSERT INTO snapshots
-            (address, price, timestamp)
+            INSERT INTO snapshots (address, price, timestamp)
             VALUES (?, ?, ?)
         """, (
             address,
@@ -279,16 +273,12 @@ def set_state(key, value):
         con.execute("""
             INSERT INTO bot_state (key, value)
             VALUES (?, ?)
-            ON CONFLICT(key)
-            DO UPDATE SET value=excluded.value
+            ON CONFLICT(key) DO UPDATE SET value=excluded.value
         """, (key, str(value)))
 
 
 # ==========================================
-# FINE DATABASE
-# ==========================================
-# ==========================================
-# SICUREZZA E AUTORIZZAZIONE
+# AUTORIZZAZIONE
 # ==========================================
 
 def authorized(update):
@@ -311,29 +301,18 @@ async def deny(update):
 
 
 # ==========================================
-# API DEXSCREENER
+# API E UTILITÀ
 # ==========================================
 
 def get_json(url):
 
     try:
-
-        response = session.get(
-            url,
-            timeout=15
-        )
-
+        response = session.get(url, timeout=15)
         response.raise_for_status()
-
         return response.json()
 
     except Exception as e:
-
-        log.warning(
-            "Errore API: %s",
-            e
-        )
-
+        log.warning("Errore API: %s", e)
         return None
 
 
@@ -386,10 +365,7 @@ def get_token_pair(address):
 
 
 # ==========================================
-# FINE API
-# ==========================================
-# ==========================================
-# SCANNER TELEGRAM AVANZATO
+# SCANNER TELEGRAM
 # ==========================================
 
 SOLANA_ADDRESS_PATTERN = re.compile(
@@ -408,7 +384,6 @@ class TelegramParser(HTMLParser):
     def handle_starttag(self, tag, attrs):
 
         attrs = dict(attrs)
-
         href = attrs.get("href", "")
 
         if "start=" in href:
@@ -422,9 +397,7 @@ class TelegramParser(HTMLParser):
 
     def handle_data(self, data):
 
-        found = SOLANA_ADDRESS_PATTERN.findall(data)
-
-        for address in found:
+        for address in SOLANA_ADDRESS_PATTERN.findall(data):
             self.addresses.add(address)
 
 
@@ -432,28 +405,22 @@ def scan_telegram_channel():
 
     try:
 
-        response = session.get(
-            CHANNEL_URL,
-            timeout=20
-        )
-
+        response = session.get(CHANNEL_URL, timeout=20)
         response.raise_for_status()
 
         parser = TelegramParser()
-
         parser.feed(response.text)
 
         addresses = set(parser.addresses)
 
-        # Ricerca supplementare nell'HTML completo
-        found = SOLANA_ADDRESS_PATTERN.findall(
-            html.unescape(response.text)
+        addresses.update(
+            SOLANA_ADDRESS_PATTERN.findall(
+                html.unescape(response.text)
+            )
         )
 
-        addresses.update(found)
-
         log.info(
-            "FEDE AI Telegram: %s indirizzi trovati",
+            "Telegram: %s indirizzi trovati",
             len(addresses)
         )
 
@@ -461,23 +428,13 @@ def scan_telegram_channel():
 
     except Exception as e:
 
-        log.warning(
-            "Errore scanner Telegram: %s",
-            e
-        )
-
+        log.warning("Errore scanner Telegram: %s", e)
         return set()
 
 
 # ==========================================
-# FINE SCANNER TELEGRAM
+# SCOPERTA TOKEN
 # ==========================================
-# ==========================================
-# SCOPERTA TOKEN SOLANA
-# ==========================================
-
-telegram_candidates = set()
-
 
 def discover_tokens():
 
@@ -485,12 +442,9 @@ def discover_tokens():
 
     addresses = set()
 
-    # Token dal canale Telegram
     telegram_candidates = scan_telegram_channel()
-
     addresses.update(telegram_candidates)
 
-    # Ultimi token DexScreener
     profiles = get_json(
         f"{DEX_BASE}/token-profiles/latest/v1"
     )
@@ -500,13 +454,11 @@ def discover_tokens():
         for item in profiles:
 
             if item.get("chainId") == "solana":
-
                 address = item.get("tokenAddress")
 
                 if address:
                     addresses.add(address)
 
-    # Token recentemente potenziati
     boosts = get_json(
         f"{DEX_BASE}/token-boosts/latest/v1"
     )
@@ -516,22 +468,18 @@ def discover_tokens():
         for item in boosts:
 
             if item.get("chainId") == "solana":
-
                 address = item.get("tokenAddress")
 
                 if address:
                     addresses.add(address)
 
-    log.info(
-        "FEDE AI: %s token scoperti",
-        len(addresses)
-    )
+    log.info("Token scoperti: %s", len(addresses))
 
     return addresses
 
 
 # ==========================================
-# ANALISI AVANZATA DEI TOKEN
+# ANALISI MULTI-SEGNale
 # ==========================================
 
 def analyze_pair(address):
@@ -545,9 +493,7 @@ def analyze_pair(address):
         (pair.get("liquidity") or {}).get("usd")
     )
 
-    market_cap = safe_float(
-        pair.get("marketCap")
-    )
+    market_cap = safe_float(pair.get("marketCap"))
 
     if market_cap <= 0:
         market_cap = safe_float(pair.get("fdv"))
@@ -556,18 +502,29 @@ def analyze_pair(address):
 
     volume_5m = safe_float(volume.get("m5"))
     volume_1h = safe_float(volume.get("h1"))
+    volume_6h = safe_float(volume.get("h6"))
     volume_24h = safe_float(volume.get("h24"))
 
     txns = pair.get("txns") or {}
-    txns_5m = txns.get("m5") or {}
 
-    buys = safe_float(txns_5m.get("buys"))
-    sells = safe_float(txns_5m.get("sells"))
+    tx5 = txns.get("m5") or {}
+    tx1 = txns.get("h1") or {}
+    tx6 = txns.get("h6") or {}
+
+    buys = safe_float(tx5.get("buys"))
+    sells = safe_float(tx5.get("sells"))
+
+    buys_1h = safe_float(tx1.get("buys"))
+    sells_1h = safe_float(tx1.get("sells"))
+
+    buys_6h = safe_float(tx6.get("buys"))
+    sells_6h = safe_float(tx6.get("sells"))
 
     price_change = pair.get("priceChange") or {}
 
     change_5m = safe_float(price_change.get("m5"))
     change_1h = safe_float(price_change.get("h1"))
+    change_6h = safe_float(price_change.get("h6"))
     change_24h = safe_float(price_change.get("h24"))
 
     price = safe_float(pair.get("priceUsd"))
@@ -575,7 +532,6 @@ def analyze_pair(address):
     if price <= 0 or market_cap <= 0:
         return None
 
-    # Filtri di base
     if not MIN_MARKET_CAP <= market_cap <= MAX_MARKET_CAP:
         return None
 
@@ -590,14 +546,12 @@ def analyze_pair(address):
 
     total_transactions = buys + sells
 
-    if total_transactions < 5:
+    if total_transactions < 8:
         return None
 
     buy_ratio = buys / total_transactions
 
-    # Scarta squilibri estremi che possono indicare
-    # dati anomali o attività poco naturale.
-    if buy_ratio > MAX_BUY_RATIO:
+    if buy_ratio > MAX_BUY_RATIO or buy_ratio < 0.52:
         return None
 
     liquidity_mc_ratio = liquidity / market_cap
@@ -605,110 +559,150 @@ def analyze_pair(address):
     if liquidity_mc_ratio < MIN_LIQUIDITY_MC_RATIO:
         return None
 
-    # Età della coppia
+    total_1h = buys_1h + sells_1h
+    buy_ratio_1h = (
+        buys_1h / total_1h
+        if total_1h > 0 else 0
+    )
+
+    total_6h = buys_6h + sells_6h
+    buy_ratio_6h = (
+        buys_6h / total_6h
+        if total_6h > 0 else 0
+    )
+
     created = safe_float(pair.get("pairCreatedAt"))
     age_minutes = None
 
     if created > 0:
-
         age_minutes = max(
             0,
             (time.time() * 1000 - created) / 60000
         )
 
+    volume_ratio = volume_1h / max(liquidity, 1)
+    volume_acceleration = (
+        volume_5m / max(volume_1h / 12, 1)
+    )
+
+    # Evita token già esplosi in pochissimo tempo.
+    if change_5m > 35:
+        return None
+
+    if change_1h > 120:
+        return None
+
+    # Evita trend fortemente negativi.
+    if change_5m < -8 or change_1h < -15:
+        return None
+
+    if volume_1h <= 0:
+        return None
+
     # ======================================
-    # PUNTEGGIO DA 0 A 100
+    # SCORE
     # ======================================
 
     score = 0
 
     # Liquidità
-    if liquidity >= 50_000:
+    if liquidity >= 100_000:
         score += 15
+    elif liquidity >= 50_000:
+        score += 14
     elif liquidity >= 20_000:
-        score += 13
-    elif liquidity >= 10_000:
-        score += 11
-    else:
-        score += 8
-
-    # Volume recente
-    if volume_5m >= 10_000:
-        score += 15
-    elif volume_5m >= 5_000:
         score += 12
+    elif liquidity >= 10_000:
+        score += 10
+    else:
+        score += 7
+
+    # Volume 5 minuti
+    if volume_5m >= 20_000:
+        score += 15
+    elif volume_5m >= 10_000:
+        score += 13
+    elif volume_5m >= 5_000:
+        score += 11
     elif volume_5m >= 2_000:
         score += 9
     else:
         score += 6
 
-    # Pressione acquisti
-    if 0.60 <= buy_ratio <= 0.85:
-        score += 15
-    elif 0.52 <= buy_ratio < 0.60:
-        score += 11
-    elif 0.85 < buy_ratio <= MAX_BUY_RATIO:
-        score += 8
+    # Rapporto acquisti/vendite
+    if 0.62 <= buy_ratio <= 0.82:
+        score += 12
+    elif 0.56 <= buy_ratio < 0.62:
+        score += 9
     else:
-        score += 4
-
-    # Momentum
-    if change_5m > 0 and change_1h > 0:
-        score += 15
-    elif change_5m > 0 or change_1h > 0:
-        score += 8
-
-    # Rapporto volume/liquidità
-    volume_ratio = volume_1h / max(liquidity, 1)
-
-    if 1 <= volume_ratio <= 5:
-        score += 10
-    elif volume_ratio > 5:
         score += 6
-    elif volume_ratio >= 0.5:
-        score += 7
 
-    # Market cap iniziale
-    if market_cap <= 50_000:
-        score += 10
-    elif market_cap <= 100_000:
+    # Coerenza acquisti su 1 ora
+    if buy_ratio_1h >= 0.60:
         score += 8
-    elif market_cap <= 300_000:
-        score += 6
-    elif market_cap <= 1_000_000:
+    elif buy_ratio_1h >= 0.53:
+        score += 5
+
+    # Coerenza acquisti su 6 ore
+    if buy_ratio_6h >= 0.58:
+        score += 5
+    elif buy_ratio_6h >= 0.52:
         score += 3
 
-    # Rapporto liquidità / market cap
-    if liquidity_mc_ratio >= 0.15:
-        score += 10
-    elif liquidity_mc_ratio >= 0.08:
-        score += 7
-    else:
-        score += 4
+    # Momentum multi-intervallo
+    if change_5m > 0 and change_1h > 0 and change_6h > 0:
+        score += 12
+    elif change_5m > 0 and change_1h > 0:
+        score += 9
+    elif change_1h > 0:
+        score += 5
 
-    # Età: preferisce coppie non troppo vecchie,
-    # ma evita di premiare eccessivamente quelle appena create.
+    # Volume rispetto alla liquidità
+    if 0.5 <= volume_ratio <= 4:
+        score += 8
+    elif 4 < volume_ratio <= 7:
+        score += 5
+    elif volume_ratio > 7:
+        score += 2
+
+    # Accelerazione volume
+    if 1.2 <= volume_acceleration <= 4:
+        score += 7
+    elif volume_acceleration > 4:
+        score += 3
+
+    # Rapporto liquidità/market cap
+    if liquidity_mc_ratio >= 0.15:
+        score += 8
+    elif liquidity_mc_ratio >= 0.08:
+        score += 6
+    else:
+        score += 3
+
+    # Età della coppia
     if age_minutes is not None:
 
-        if 10 <= age_minutes <= 360:
-            score += 10
-        elif age_minutes < 10:
-            score += 4
-        elif age_minutes <= 1440:
-            score += 7
+        if 15 <= age_minutes <= 360:
+            score += 8
+        elif 360 < age_minutes <= 1440:
+            score += 5
+        elif age_minutes < 15:
+            score += 2
         else:
-            score += 3
+            score += 1
 
-    # Penalità per rialzi estremi già avvenuti
-    if change_5m > 50:
-        score -= 15
+    # Penalità per movimenti troppo violenti.
+    if change_5m > 20:
+        score -= 8
 
-    if change_1h > 150:
-        score -= 15
+    if change_1h > 60:
+        score -= 8
 
-    # Bonus provenienza dal canale Telegram
+    if change_24h < -30:
+        score -= 5
+
     if address in telegram_candidates:
-        score += 3
+        score += 2
 
     score = max(0, min(100, score))
 
@@ -721,14 +715,19 @@ def analyze_pair(address):
         "liquidity": liquidity,
         "volume_5m": volume_5m,
         "volume_1h": volume_1h,
+        "volume_6h": volume_6h,
         "volume_24h": volume_24h,
         "buys": int(buys),
         "sells": int(sells),
         "buy_ratio": buy_ratio,
+        "buy_ratio_1h": buy_ratio_1h,
+        "buy_ratio_6h": buy_ratio_6h,
         "change_5m": change_5m,
         "change_1h": change_1h,
+        "change_6h": change_6h,
         "change_24h": change_24h,
         "liquidity_mc_ratio": liquidity_mc_ratio,
+        "volume_ratio": volume_ratio,
         "age_minutes": age_minutes,
         "score": score,
         "url": pair.get("url", ""),
@@ -737,21 +736,13 @@ def analyze_pair(address):
 
 
 # ==========================================
-# FINE ANALISI TOKEN
-# ==========================================
-# ==========================================
-# EVENTI PER NOTIFICHE TELEGRAM
-# ==========================================
-
-pending_events = []
-
-
-# ==========================================
-# COSTI DI RETE PAPER
+# COSTI PAPER
 # ==========================================
 
 def get_sol_usd_price():
+
     now = time.time()
+
     if (
         _sol_price_cache["price"] > 0
         and now - _sol_price_cache["updated"] < SOL_PRICE_CACHE_SECONDS
@@ -761,21 +752,53 @@ def get_sol_usd_price():
     data = get_json(
         "https://api.coingecko.com/api/v3/simple/price?ids=solana&vs_currencies=usd"
     )
-    price = safe_float((data or {}).get("solana", {}).get("usd"))
+
+    price = safe_float(
+        (data or {}).get("solana", {}).get("usd")
+    )
+
     if price > 0:
         _sol_price_cache["price"] = price
         _sol_price_cache["updated"] = now
         return price
 
-    log.warning("Prezzo SOL non disponibile: fee rete PAPER non aggiornata.")
+    log.warning("Prezzo SOL non disponibile: uso ultima quotazione memorizzata.")
     return _sol_price_cache["price"]
 
 
 def paper_network_fee_usd():
+
     sol_price = get_sol_usd_price()
+
     if sol_price <= 0:
         return 0.0
-    return (SOL_NETWORK_FEE + SOL_PRIORITY_FEE) * sol_price
+
+    return (
+        SOL_NETWORK_FEE + SOL_PRIORITY_FEE
+    ) * sol_price
+
+
+# ==========================================
+# CONTROLLO RIACQUISTI
+# ==========================================
+
+def recently_traded(address):
+
+    cutoff = (
+        datetime.now(timezone.utc)
+        - timedelta(hours=REBUY_COOLDOWN_HOURS)
+    ).isoformat()
+
+    with db() as con:
+        row = con.execute("""
+            SELECT session_id
+            FROM trade_sessions
+            WHERE address=? AND opened>=?
+            ORDER BY opened DESC
+            LIMIT 1
+        """, (address, cutoff)).fetchone()
+
+    return row is not None
 
 
 # ==========================================
@@ -790,10 +813,17 @@ def paper_buy(token):
     if price <= 0:
         return False
 
+    if token.get("score", 0) < MIN_SCORE:
+        return False
+
     network_fee = paper_network_fee_usd()
     total_debit = TRADE_AMOUNT + network_fee
-    session_id = str(uuid.uuid4())
+
+    if recently_traded(address):
+        return False
+
     execution_price = price * (1 + PAPER_SLIPPAGE_RATE)
+    session_id = str(uuid.uuid4())
 
     with db() as con:
 
@@ -807,6 +837,13 @@ def paper_buy(token):
         balance = float(balance_row[0])
 
         if balance < total_debit:
+            return False
+
+        count = con.execute(
+            "SELECT COUNT(*) FROM positions"
+        ).fetchone()[0]
+
+        if count >= MAX_OPEN_POSITIONS:
             return False
 
         existing = con.execute(
@@ -832,43 +869,43 @@ def paper_buy(token):
             INSERT INTO trade_sessions
             (session_id, address, symbol, opened, invested_total)
             VALUES (?, ?, ?, ?, ?)
-        """, (session_id, address, token["symbol"], now, total_debit))
+        """, (
+            session_id,
+            address,
+            token["symbol"],
+            now,
+            total_debit
+        ))
 
-        con.execute(
-            """
+        con.execute("""
             INSERT INTO positions
             (address, symbol, name, entry, quantity,
              invested, highest, opened, session_id)
             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-            """,
-            (
-                address,
-                token["symbol"],
-                token["name"],
-                execution_price,
-                quantity,
-                total_debit,
-                execution_price,
-                now,
-                session_id
-            )
-        )
+        """, (
+            address,
+            token["symbol"],
+            token["name"],
+            execution_price,
+            quantity,
+            total_debit,
+            execution_price,
+            now,
+            session_id
+        ))
 
-        con.execute(
-            """
+        con.execute("""
             INSERT INTO trades
             (address, symbol, side, price, quantity, pnl, timestamp, session_id)
             VALUES (?, ?, 'BUY', ?, ?, 0, ?, ?)
-            """,
-            (
-                address,
-                token["symbol"],
-                execution_price,
-                quantity,
-                now,
-                session_id
-            )
-        )
+        """, (
+            address,
+            token["symbol"],
+            execution_price,
+            quantity,
+            now,
+            session_id
+        ))
 
     pending_events.append({
         "side": "BUY",
@@ -885,33 +922,31 @@ def paper_buy(token):
     })
 
     log.info(
-        "PAPER BUY %s | Score %s | fee rete $%.6f | slippage %.2f%%",
-        token["symbol"], token["score"], network_fee, PAPER_SLIPPAGE_RATE * 100
+        "PAPER BUY %s | Score %s | rete $%.6f",
+        token["symbol"],
+        token["score"],
+        network_fee
     )
 
     return True
 
 
 # ==========================================
-# AGGIORNAMENTO PREZZO MASSIMO
+# AGGIORNAMENTO MASSIMO
 # ==========================================
 
 def update_highest(address, price):
 
     with db() as con:
-
-        con.execute(
-            """
+        con.execute("""
             UPDATE positions
-            SET highest = MAX(highest, ?)
-            WHERE address = ?
-            """,
-            (price, address)
-        )
+            SET highest=MAX(highest, ?)
+            WHERE address=?
+        """, (price, address))
 
 
 # ==========================================
-# VENDITA PAPER
+# VENDITA COMPLETA PAPER
 # ==========================================
 
 def paper_sell(position, price, reason, image=""):
@@ -929,9 +964,13 @@ def paper_sell(position, price, reason, image=""):
 
     network_fee = paper_network_fee_usd()
     execution_price = price * (1 - PAPER_SLIPPAGE_RATE)
-    proceeds = max(0.0, quantity * execution_price * (1 - FEE_RATE) - network_fee)
-    pnl = proceeds - invested
 
+    proceeds = max(
+        0.0,
+        quantity * execution_price * (1 - FEE_RATE) - network_fee
+    )
+
+    pnl = proceeds - invested
     now = datetime.now(timezone.utc).isoformat()
 
     with db() as con:
@@ -944,35 +983,38 @@ def paper_sell(position, price, reason, image=""):
         if not current:
             return False
 
-        con.execute(
-            """
+        con.execute("""
             UPDATE account
-            SET balance = balance + ?
-            WHERE id = 1
-            """,
-            (proceeds,)
-        )
+            SET balance=balance+?
+            WHERE id=1
+        """, (proceeds,))
 
         con.execute(
             "DELETE FROM positions WHERE address=?",
             (address,)
         )
 
-        con.execute(
-            """
+        con.execute("""
             INSERT INTO trades
             (address, symbol, side, price, quantity, pnl, timestamp, session_id)
             VALUES (?, ?, 'SELL', ?, ?, ?, ?, ?)
-            """,
-            (address, symbol, execution_price, quantity, pnl, now, session_id)
-        )
+        """, (
+            address,
+            symbol,
+            execution_price,
+            quantity,
+            pnl,
+            now,
+            session_id
+        ))
 
         if session_id:
             con.execute("""
                 UPDATE trade_sessions
                 SET realized_proceeds=realized_proceeds+?,
                     realized_pnl=realized_pnl+?,
-                    closed=?, is_closed=1
+                    closed=?,
+                    is_closed=1
                 WHERE session_id=?
             """, (proceeds, pnl, now, session_id))
 
@@ -981,7 +1023,6 @@ def paper_sell(position, price, reason, image=""):
         "symbol": symbol,
         "address": address,
         "price": execution_price,
-        "market_price": price,
         "proceeds": proceeds,
         "pnl": pnl,
         "network_fee": network_fee,
@@ -990,8 +1031,10 @@ def paper_sell(position, price, reason, image=""):
     })
 
     log.info(
-        "PAPER SELL %s | PNL %.4f | fee rete %.6f | slippage %.2f%% | %s",
-        symbol, pnl, network_fee, PAPER_SLIPPAGE_RATE * 100, reason
+        "PAPER SELL %s | PNL %.4f | %s",
+        symbol,
+        pnl,
+        reason
     )
 
     return True
@@ -1017,16 +1060,19 @@ def paper_sell_partial(position, price, percent, reason, image=""):
 
     sell_quantity = quantity * percent / 100
     remaining_quantity = quantity - sell_quantity
+
     allocated_invested = invested * percent / 100
     remaining_invested = invested - allocated_invested
 
     network_fee = paper_network_fee_usd()
     execution_price = price * (1 - PAPER_SLIPPAGE_RATE)
-    proceeds = max(
-        0.0, sell_quantity * execution_price * (1 - FEE_RATE) - network_fee
-    )
-    pnl = proceeds - allocated_invested
 
+    proceeds = max(
+        0.0,
+        sell_quantity * execution_price * (1 - FEE_RATE) - network_fee
+    )
+
+    pnl = proceeds - allocated_invested
     now = datetime.now(timezone.utc).isoformat()
 
     with db() as con:
@@ -1039,32 +1085,35 @@ def paper_sell_partial(position, price, percent, reason, image=""):
         if not current:
             return False
 
-        con.execute(
-            """
+        con.execute("""
             UPDATE account
-            SET balance = balance + ?
-            WHERE id = 1
-            """,
-            (proceeds,)
-        )
+            SET balance=balance+?
+            WHERE id=1
+        """, (proceeds,))
 
-        con.execute(
-            """
+        con.execute("""
             UPDATE positions
             SET quantity=?, invested=?
             WHERE address=?
-            """,
-            (remaining_quantity, remaining_invested, address)
-        )
+        """, (
+            remaining_quantity,
+            remaining_invested,
+            address
+        ))
 
-        con.execute(
-            """
+        con.execute("""
             INSERT INTO trades
             (address, symbol, side, price, quantity, pnl, timestamp, session_id)
             VALUES (?, ?, 'SELL', ?, ?, ?, ?, ?)
-            """,
-            (address, symbol, execution_price, sell_quantity, pnl, now, session_id)
-        )
+        """, (
+            address,
+            symbol,
+            execution_price,
+            sell_quantity,
+            pnl,
+            now,
+            session_id
+        ))
 
         if session_id:
             con.execute("""
@@ -1079,7 +1128,6 @@ def paper_sell_partial(position, price, percent, reason, image=""):
         "symbol": symbol,
         "address": address,
         "price": execution_price,
-        "market_price": price,
         "proceeds": proceeds,
         "pnl": pnl,
         "network_fee": network_fee,
@@ -1088,18 +1136,17 @@ def paper_sell_partial(position, price, percent, reason, image=""):
     })
 
     log.info(
-        "PAPER PARTIAL SELL %s | %.1f%% | PNL %.4f | fee %.6f | slippage %.2f%% | %s",
-        symbol, percent, pnl, network_fee, PAPER_SLIPPAGE_RATE * 100, reason
+        "PAPER PARTIAL SELL %s | %.1f%% | PNL %.4f",
+        symbol,
+        percent,
+        pnl
     )
 
     return True
 
 
 # ==========================================
-# FINE MOTORE PAPER
-# ==========================================
-# ==========================================
-# GESTIONE AVANZATA DELLE POSIZIONI
+# GESTIONE POSIZIONI
 # ==========================================
 
 def manage_positions():
@@ -1128,10 +1175,7 @@ def manage_positions():
 
         image = (pair.get("info") or {}).get("imageUrl", "")
 
-        # Salva lo storico dei prezzi
         save_snapshot(address, price)
-
-        # Aggiorna il massimo raggiunto
         update_highest(address, price)
 
         highest = max(highest, price)
@@ -1139,10 +1183,7 @@ def manage_positions():
         pnl_percent = (price - entry) / entry * 100
         peak_percent = (highest - entry) / entry * 100
 
-        # ----------------------------------
-        # STOP LOSS DI PROTEZIONE
-        # ----------------------------------
-
+        # STOP LOSS
         if pnl_percent <= -STOP_LOSS * 100:
 
             paper_sell(
@@ -1154,15 +1195,17 @@ def manage_positions():
 
             continue
 
-        # ----------------------------------
-        # TAKE PROFIT A SCAGLIONI
-        # ----------------------------------
-
+        # TAKE PROFIT PROGRESSIVO
         for target, percent in TAKE_PROFIT_TARGETS:
 
-            profit_key = f"partial_{address}_{opened}_profit_{target}"
+            profit_key = (
+                f"partial_{address}_{opened}_profit_{target}"
+            )
 
-            if pnl_percent >= target and get_state(profit_key, "0") != "1":
+            if (
+                pnl_percent >= target
+                and get_state(profit_key, "0") != "1"
+            ):
 
                 if paper_sell_partial(
                     position,
@@ -1175,7 +1218,6 @@ def manage_positions():
 
                 break
 
-        # Ricarica la posizione aggiornata dopo una possibile vendita parziale.
         position = next(
             (p for p in get_positions() if p[0] == address),
             None
@@ -1184,21 +1226,15 @@ def manage_positions():
         if position is None:
             continue
 
-        # ----------------------------------
         # TRAILING STOP DINAMICO
-        # ----------------------------------
-
         if peak_percent >= TRAILING_ACTIVATION * 100:
 
             if peak_percent >= 100:
                 trailing_distance = 0.04
-
             elif peak_percent >= 50:
                 trailing_distance = 0.05
-
             elif peak_percent >= 25:
                 trailing_distance = 0.06
-
             else:
                 trailing_distance = TRAILING_DISTANCE
 
@@ -1215,23 +1251,11 @@ def manage_positions():
 
                 continue
 
-        # ----------------------------------
-        # CONTROLLO MOMENTUM
-        # ----------------------------------
-
+        # TIME STOP E MOMENTUM
         price_change = pair.get("priceChange") or {}
 
-        change_5m = safe_float(
-            price_change.get("m5")
-        )
-
-        change_1h = safe_float(
-            price_change.get("h1")
-        )
-
-        # ----------------------------------
-        # TIME STOP
-        # ----------------------------------
+        change_5m = safe_float(price_change.get("m5"))
+        change_1h = safe_float(price_change.get("h1"))
 
         try:
 
@@ -1245,7 +1269,6 @@ def manage_positions():
             ).total_seconds() / 3600
 
         except Exception:
-
             age_hours = 0
 
         if age_hours >= TIME_STOP_HOURS:
@@ -1279,7 +1302,7 @@ def manage_positions():
 
 
 # ==========================================
-# CLASSIFICA DEI MIGLIORI TOKEN
+# CLASSIFICA CANDIDATE
 # ==========================================
 
 def rank_candidates(addresses):
@@ -1311,6 +1334,7 @@ def rank_candidates(addresses):
     candidates.sort(
         key=lambda item: (
             item["score"],
+            item["buy_ratio"],
             item["volume_5m"],
             item["liquidity"]
         ),
@@ -1321,10 +1345,7 @@ def rank_candidates(addresses):
 
 
 # ==========================================
-# FINE GESTIONE POSIZIONI
-# ==========================================
-# ==========================================
-# NOTIFICHE TELEGRAM FEDE AI
+# NOTIFICHE TELEGRAM
 # ==========================================
 
 async def send_event_notifications(context):
@@ -1359,7 +1380,6 @@ async def send_event_notifications(context):
         else:
 
             pnl = event["pnl"]
-
             result = "🟢 PROFITTO" if pnl >= 0 else "🔴 PERDITA"
 
             message = (
@@ -1407,19 +1427,12 @@ async def send_event_notifications(context):
 
         except Exception as e:
 
-            log.error(
-                "Errore invio notifica Telegram: %s",
-                e
-            )
-
+            log.error("Errore notifica Telegram: %s", e)
             pending_events.append(event)
 
 
 # ==========================================
-# FINE NOTIFICHE
-# ==========================================
-# ==========================================
-# SCANSIONE INTELLIGENTE FEDE AI
+# SCANSIONE BOT
 # ==========================================
 
 async def run_scan(context=None):
@@ -1433,6 +1446,7 @@ async def run_scan(context=None):
     async with scan_lock:
 
         try:
+
             log.info("Avvio scansione FEDE AI")
 
             addresses = await asyncio.to_thread(
@@ -1455,19 +1469,28 @@ async def run_scan(context=None):
 
             bought = 0
 
+            # Massimo un acquisto per scansione.
             for token in candidates:
 
-                if await asyncio.to_thread(
+                if bought >= MAX_BUYS_PER_SCAN:
+                    break
+
+                if len(get_positions()) >= MAX_OPEN_POSITIONS:
+                    break
+
+                success = await asyncio.to_thread(
                     paper_buy,
                     token
-                ):
+                )
+
+                if success:
                     bought += 1
 
             if context is not None:
                 await send_event_notifications(context)
 
             log.info(
-                "Scansione completata: %s monete analizzate, %s candidate, %s acquisti.",
+                "Scansione: %s token, %s candidate, %s acquisti.",
                 len(addresses),
                 len(candidates),
                 bought
@@ -1475,9 +1498,9 @@ async def run_scan(context=None):
 
         except Exception as e:
 
-            log.exception("Errore durante la scansione: %s", e)
+            log.exception("Errore scansione: %s", e)
 
-            if context is not None:
+            if context is not None and ADMIN_USER_ID:
                 try:
                     await context.bot.send_message(
                         chat_id=int(ADMIN_USER_ID),
@@ -1488,10 +1511,7 @@ async def run_scan(context=None):
 
 
 # ==========================================
-# FINE SCANSIONE
-# ==========================================
-# ==========================================
-# REPORT ORARIO: TOP 5 TRADE CHIUSI
+# REPORT ORARIO
 # ==========================================
 
 async def send_top_trades_report(context):
@@ -1499,166 +1519,63 @@ async def send_top_trades_report(context):
     if not ADMIN_USER_ID:
         return
 
-    since = (datetime.now(timezone.utc) - timedelta(seconds=TOP_TRADES_INTERVAL)).isoformat()
+    since = (
+        datetime.now(timezone.utc)
+        - timedelta(seconds=TOP_TRADES_INTERVAL)
+    ).isoformat()
 
     with db() as con:
         rows = con.execute("""
             SELECT symbol, invested_total, realized_proceeds, realized_pnl
             FROM trade_sessions
-            WHERE is_closed=1 AND closed >= ?
+            WHERE is_closed=1 AND closed>=?
             ORDER BY realized_pnl DESC
             LIMIT 5
         """, (since,)).fetchall()
 
-    lines = ["🏆 <b>FEDE AI — TOP 5 TRADE PAPER DELL'ULTIMA ORA</b>", ""]
+    lines = [
+        "🏆 <b>FEDE AI — TOP 5 TRADE PAPER DELL'ULTIMA ORA</b>",
+        ""
+    ]
+
     if not rows:
         lines.append("Nessuna posizione chiusa nell'ultima ora.")
+
     else:
+
         for i, (symbol, invested, proceeds, pnl) in enumerate(rows, 1):
+
             icon = "🟢" if safe_float(pnl) >= 0 else "🔴"
+
             lines.append(
                 f"<b>{i}. {html.escape(str(symbol or '???'))}</b> {icon}\n"
                 f"Profitto netto: <b>${safe_float(pnl):+.4f}</b>\n"
-                f"Investito: ${safe_float(invested):.4f} | Incassato: ${safe_float(proceeds):.4f}\n"
+                f"Investito: ${safe_float(invested):.4f} | "
+                f"Incassato: ${safe_float(proceeds):.4f}\n"
             )
 
-    lines.append("<i>Simulazione PAPER con costi stimati configurati.</i>")
+    lines.append("<i>Simulazione PAPER con costi stimati.</i>")
+
     try:
         await context.bot.send_message(
-            chat_id=int(ADMIN_USER_ID), text="\n".join(lines),
-            parse_mode="HTML", disable_web_page_preview=True
+            chat_id=int(ADMIN_USER_ID),
+            text="\n".join(lines),
+            parse_mode="HTML",
+            disable_web_page_preview=True
         )
+
     except Exception as e:
-        log.error("Errore invio report TOP 5: %s", e)
+        log.error("Errore report TOP 5: %s", e)
 
 
 # ==========================================
 # COMANDI TELEGRAM
 # ==========================================
 
-def wallet_menu_keyboard():
-    return InlineKeyboardMarkup([
-        [InlineKeyboardButton("🔗 Collega Phantom", callback_data="wallet_connect")],
-        [InlineKeyboardButton("🔌 Scollega dal bot", callback_data="wallet_disconnect")],
-    ])
-
-
-def get_linked_wallet(user_id):
-    with db() as con:
-        row = con.execute(
-            "SELECT address FROM wallet_links WHERE user_id=?", (int(user_id),)
-        ).fetchone()
-    return row[0] if row else None
-
-
-async def wallet_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if not authorized(update):
-        await deny(update)
-        return
-
-    address = get_linked_wallet(update.effective_user.id)
-    if address:
-        message = (
-            "👛 <b>Phantom collegato</b>\n\n"
-            f"Wallet: <code>{html.escape(address)}</code>"
-        )
-    else:
-        message = "👛 Nessun wallet Phantom collegato. Premi il pulsante qui sotto."
-
-    await update.message.reply_text(
-        message, parse_mode="HTML", reply_markup=wallet_menu_keyboard()
-    )
-
-
-async def wallet_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    query = update.callback_query
-    if not query:
-        return
-    if not authorized(update):
-        await query.answer("Accesso non autorizzato.", show_alert=True)
-        return
-    await query.answer()
-
-    user_id = int(update.effective_user.id)
-
-    if query.data == "wallet_disconnect":
-        with db() as con:
-            con.execute("DELETE FROM wallet_links WHERE user_id=?", (user_id,))
-            con.execute("DELETE FROM wallet_connect_tokens WHERE user_id=?", (user_id,))
-        await query.edit_message_text(
-            "🔌 Wallet scollegato da FEDE AI. Per revocare anche l'autorizzazione del sito, rimuovilo dalle Connected Apps di Phantom.",
-            reply_markup=wallet_menu_keyboard()
-        )
-        return
-
-    if query.data == "wallet_cancel":
-        with db() as con:
-            con.execute("DELETE FROM wallet_connect_tokens WHERE user_id=?", (user_id,))
-        await query.edit_message_text("Collegamento Phantom annullato.", reply_markup=wallet_menu_keyboard())
-        return
-
-    if query.data == "wallet_connect":
-        if not PHANTOM_CONNECT_URL:
-            await query.edit_message_text(
-                "⚠️ Pagina Phantom non configurata. Pubblica index.html su GitHub Pages e aggiungi il secret PHANTOM_CONNECT_URL.",
-                reply_markup=wallet_menu_keyboard()
-            )
-            return
-
-        token = uuid.uuid4().hex[:10]
-        expires_at = time.time() + 600
-        with db() as con:
-            con.execute("DELETE FROM wallet_connect_tokens WHERE expires_at < ?", (time.time(),))
-            con.execute(
-                "INSERT INTO wallet_connect_tokens(token, user_id, expires_at, used) VALUES (?, ?, ?, 0)",
-                (token, user_id, expires_at)
-            )
-
-        bot_user = await context.bot.get_me()
-        query_string = urlencode({"token": token, "bot": bot_user.username or ""})
-        separator = "&" if "?" in PHANTOM_CONNECT_URL else "?"
-        connect_url = PHANTOM_CONNECT_URL + separator + query_string
-
-        await query.edit_message_text(
-            "🔗 Apri la pagina e approva in Phantom la sola connessione del wallet. Poi torna su Telegram e conferma. Non verrà richiesta alcuna transazione, seed phrase o chiave privata.",
-            reply_markup=InlineKeyboardMarkup([
-                [InlineKeyboardButton("Apri collegamento Phantom", url=connect_url)],
-                [InlineKeyboardButton("Annulla", callback_data="wallet_cancel")],
-            ])
-        )
-
-
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     if not authorized(update):
         await deny(update)
-        return
-
-    # Conferma del wallet al rientro dalla pagina Phantom.
-    if context.args and context.args[0].startswith("w_"):
-        parts = context.args[0].split("_", 2)
-        if len(parts) == 3:
-            _, token, address = parts
-            if re.fullmatch(r"[1-9A-HJ-NP-Za-km-z]{32,44}", address or ""):
-                with db() as con:
-                    row = con.execute(
-                        "SELECT user_id, expires_at, used FROM wallet_connect_tokens WHERE token=?",
-                        (token,)
-                    ).fetchone()
-                    if row and int(row[0]) == int(update.effective_user.id) and float(row[1]) >= time.time() and int(row[2]) == 0:
-                        con.execute(
-                            "INSERT INTO wallet_links(user_id, address, connected_at) VALUES (?, ?, ?) "
-                            "ON CONFLICT(user_id) DO UPDATE SET address=excluded.address, connected_at=excluded.connected_at",
-                            (int(update.effective_user.id), address, datetime.now(timezone.utc).isoformat())
-                        )
-                        con.execute("UPDATE wallet_connect_tokens SET used=1 WHERE token=?", (token,))
-                        con.execute("DELETE FROM wallet_connect_tokens WHERE token=?", (token,))
-                        await update.message.reply_text(
-                            "✅ Phantom collegato a FEDE AI!\n\nWallet: <code>" + html.escape(address) + "</code>",
-                            parse_mode="HTML", reply_markup=wallet_menu_keyboard()
-                        )
-                        return
-        await update.message.reply_text("⚠️ Link non valido, scaduto o già utilizzato. Riprova con /wallet.")
         return
 
     await update.message.reply_text(
@@ -1673,14 +1590,11 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "/grafico - Grafico risultati\n"
         "/market - Migliori candidate\n"
         "/scan - Scansione manuale\n"
-        "/wallet - Collega o scollega Phantom\n"
-        "/help - Aiuto",
-        reply_markup=wallet_menu_keyboard()
+        "/help - Aiuto"
     )
 
 
 async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
-
     await start(update, context)
 
 
@@ -1691,14 +1605,13 @@ async def status(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
 
     positions = get_positions()
-    balance = get_balance()
 
     await update.message.reply_text(
         "🤖 FEDE AI — STATUS\n\n"
         "🟢 Bot operativo\n"
         "🧪 Modalità PAPER\n"
-        f"💰 Saldo: ${balance:.2f}\n"
-        f"📊 Posizioni aperte: {len(positions)}\n"
+        f"💰 Saldo: ${get_balance():.2f}\n"
+        f"📊 Posizioni aperte: {len(positions)}/{MAX_OPEN_POSITIONS}\n"
         f"🔎 Candidate selezionate: {len(latest_candidates)}"
     )
 
@@ -1730,9 +1643,7 @@ async def portfolio(update: Update, context: ContextTypes.DEFAULT_TYPE):
     positions = get_positions()
 
     if not positions:
-        await update.message.reply_text(
-            "📭 Nessuna posizione aperta."
-        )
+        await update.message.reply_text("📭 Nessuna posizione aperta.")
         return
 
     lines = ["📊 FEDE AI — PORTAFOGLIO\n"]
@@ -1749,12 +1660,10 @@ async def portfolio(update: Update, context: ContextTypes.DEFAULT_TYPE):
             address
         )
 
-        price = safe_float(
-            pair.get("priceUsd")
-        ) if pair else 0
+        price = safe_float(pair.get("priceUsd")) if pair else 0
 
         if entry > 0 and price > 0:
-            pnl = ((price - entry) / entry) * 100
+            pnl = (price - entry) / entry * 100
             result = f"{pnl:+.2f}%"
         else:
             result = "Prezzo non disponibile"
@@ -1780,27 +1689,22 @@ async def stats(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     with db() as con:
 
-        row = con.execute(
-            """
+        row = con.execute("""
             SELECT
                 COUNT(*),
-                SUM(CASE WHEN pnl > 0 THEN 1 ELSE 0 END),
-                SUM(CASE WHEN pnl <= 0 THEN 1 ELSE 0 END),
+                SUM(CASE WHEN pnl>0 THEN 1 ELSE 0 END),
+                SUM(CASE WHEN pnl<=0 THEN 1 ELSE 0 END),
                 COALESCE(SUM(pnl), 0)
             FROM trades
-            WHERE side = 'SELL'
-            """
-        ).fetchone()
+            WHERE side='SELL'
+        """).fetchone()
 
     total = row[0] or 0
     wins = row[1] or 0
     losses = row[2] or 0
     pnl = row[3] or 0
 
-    win_rate = (
-        wins / total * 100
-        if total > 0 else 0
-    )
+    win_rate = wins / total * 100 if total > 0 else 0
 
     await update.message.reply_text(
         "📈 FEDE AI — STATISTICHE\n\n"
@@ -1828,8 +1732,7 @@ async def market(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     if not candidates:
         await update.message.reply_text(
-            "🔎 Nessuna candidata disponibile.\n"
-            "Prova /scan."
+            "🔎 Nessuna candidata disponibile.\nProva /scan."
         )
         return
 
@@ -1845,7 +1748,8 @@ async def market(update: Update, context: ContextTypes.DEFAULT_TYPE):
             f"Market cap: ${token['market_cap']:,.0f}\n"
             f"Liquidità: ${token['liquidity']:,.0f}\n"
             f"Volume 5m: ${token['volume_5m']:,.0f}\n"
-            f"Acquisti: {token['buy_ratio'] * 100:.1f}%\n"
+            f"Acquisti 5m: {token['buy_ratio'] * 100:.1f}%\n"
+            f"Momentum 1h: {token['change_1h']:+.2f}%\n"
             f"<a href=\"{html.escape(token['url'])}\">DexScreener</a>\n"
         )
 
@@ -1885,14 +1789,12 @@ async def grafico(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     with db() as con:
 
-        rows = con.execute(
-            """
+        rows = con.execute("""
             SELECT timestamp, pnl
             FROM trades
-            WHERE side = 'SELL'
+            WHERE side='SELL'
             ORDER BY id ASC
-            """
-        ).fetchall()
+        """).fetchall()
 
     if not rows:
         await update.message.reply_text(
@@ -1941,6 +1843,12 @@ def main():
     if not ADMIN_USER_ID:
         raise RuntimeError("ADMIN_USER_ID mancante.")
 
+    if not 0 <= FEE_RATE < 1:
+        raise RuntimeError("SWAP_FEE_RATE non valido.")
+
+    if not 0 <= PAPER_SLIPPAGE_RATE < 1:
+        raise RuntimeError("PAPER_SLIPPAGE_RATE non valido.")
+
     init_db()
 
     app = (
@@ -1958,8 +1866,6 @@ def main():
     app.add_handler(CommandHandler("market", market))
     app.add_handler(CommandHandler("scan", scan_command))
     app.add_handler(CommandHandler("grafico", grafico))
-    app.add_handler(CommandHandler("wallet", wallet_command))
-    app.add_handler(CallbackQueryHandler(wallet_callback, pattern=r"^wallet_(connect|disconnect|cancel)$"))
 
     app.job_queue.run_repeating(
         run_scan,
