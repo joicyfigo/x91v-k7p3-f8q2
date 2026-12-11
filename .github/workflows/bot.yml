@@ -31,7 +31,7 @@ jobs:
       - name: Ripristina database PAPER
         uses: actions/cache@v4
         with:
-          path: paper_trading.db
+          path: paper_trading.db*
           key: fede-ai-paper-${{ github.ref_name }}-${{ github.run_id }}
           restore-keys: |
             fede-ai-paper-${{ github.ref_name }}-
@@ -45,18 +45,16 @@ jobs:
         env:
           BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
           ADMIN_USER_ID: ${{ secrets.ADMIN_USER_ID }}
+          PHANTOM_CONNECT_URL: ${{ secrets.PHANTOM_CONNECT_URL }}
           PYTHONUNBUFFERED: "1"
         run: |
           while true; do
             echo "Avvio FEDE AI..."
-
             if python main.py; then
               echo "FEDE AI terminato."
             else
               echo "FEDE AI si è interrotto."
             fi
-
             echo "Nuovo tentativo tra 10 secondi..."
             sleep 10
           done
-          
