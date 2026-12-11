@@ -61,10 +61,15 @@ MIN_VOLUME_5M = 500
 MIN_SCORE = 75
 
 # Gestione rischio
-STOP_LOSS = 0.15  # Stop loss massimo: -15%.
-TRAILING_ACTIVATION = 0.20  # Attiva il trailing dopo un massimo di +20%.
-TRAILING_DISTANCE = 0.12  # Distanza iniziale dal massimo: 12%.
-TAKE_PROFIT_TARGETS = ((20, 20), (40, 20), (70, 20), (100, 20), (150, 20))
+STOP_LOSS = 0.08
+TRAILING_ACTIVATION = 0.12
+TRAILING_DISTANCE = 0.08
+
+TAKE_PROFIT_TARGETS = (
+    (8, 30),
+    (15, 42.857142857),
+    (25, 50)
+)
 
 TIME_STOP_HOURS = 4
 TIME_STOP_MIN_PNL = -5.0
@@ -90,6 +95,7 @@ session.headers.update({
 latest_candidates = {}
 
 scan_lock = asyncio.Lock()
+
 # ==========================================
 # DATABASE FEDE AI
 # ==========================================
@@ -311,6 +317,7 @@ async def deny(update):
 def get_json(url):
 
     try:
+
         response = session.get(
             url,
             timeout=15
@@ -907,7 +914,7 @@ def update_highest(address, price):
 # VENDITA PAPER
 # ==========================================
 
-def paper_sell(position, price, reason):
+def paper_sell(position, price, reason, image=""):
 
     address = position[0]
     symbol = position[1]
@@ -978,7 +985,8 @@ def paper_sell(position, price, reason):
         "proceeds": proceeds,
         "pnl": pnl,
         "network_fee": network_fee,
-        "reason": reason
+        "reason": reason,
+        "image": image
     })
 
     log.info(
@@ -993,7 +1001,7 @@ def paper_sell(position, price, reason):
 # VENDITA PARZIALE PAPER
 # ==========================================
 
-def paper_sell_partial(position, price, percent, reason):
+def paper_sell_partial(position, price, percent, reason, image=""):
 
     address = position[0]
     symbol = position[1]
@@ -1075,7 +1083,8 @@ def paper_sell_partial(position, price, percent, reason):
         "proceeds": proceeds,
         "pnl": pnl,
         "network_fee": network_fee,
-        "reason": reason
+        "reason": reason,
+        "image": image
     })
 
     log.info(
@@ -1117,6 +1126,8 @@ def manage_positions():
         if price <= 0:
             continue
 
+        image = (pair.get("info") or {}).get("imageUrl", "")
+
         # Salva lo storico dei prezzi
         save_snapshot(address, price)
 
@@ -1131,41 +1142,75 @@ def manage_positions():
         # ----------------------------------
         # STOP LOSS DI PROTEZIONE
         # ----------------------------------
+
         if pnl_percent <= -STOP_LOSS * 100:
 
             paper_sell(
                 position,
                 price,
-                "STOP LOSS"
+                f"STOP LOSS -{STOP_LOSS * 100:.0f}%",
+                image
             )
 
+            continue
+
+        # ----------------------------------
+        # TAKE PROFIT A SCAGLIONI
+        # ----------------------------------
+
+        for target, percent in TAKE_PROFIT_TARGETS:
+
+            profit_key = f"partial_{address}_{opened}_profit_{target}"
+
+            if pnl_percent >= target and get_state(profit_key, "0") != "1":
+
+                if paper_sell_partial(
+                    position,
+                    price,
+                    percent,
+                    f"TAKE PROFIT +{target}%",
+                    image
+                ):
+                    set_state(profit_key, "1")
+
+                break
+
+        # Ricarica la posizione aggiornata dopo una possibile vendita parziale.
+        position = next(
+            (p for p in get_positions() if p[0] == address),
+            None
+        )
+
+        if position is None:
             continue
 
         # ----------------------------------
         # TRAILING STOP DINAMICO
         # ----------------------------------
 
-        if peak_percent >= 15:
+        if peak_percent >= TRAILING_ACTIVATION * 100:
 
             if peak_percent >= 100:
-                trailing_distance = 0.06
+                trailing_distance = 0.04
 
             elif peak_percent >= 50:
-                trailing_distance = 0.08
+                trailing_distance = 0.05
+
+            elif peak_percent >= 25:
+                trailing_distance = 0.06
 
             else:
                 trailing_distance = TRAILING_DISTANCE
 
-            trailing_price = (
-                highest * (1 - trailing_distance)
-            )
+            trailing_price = highest * (1 - trailing_distance)
 
             if price <= trailing_price:
 
                 paper_sell(
                     position,
                     price,
-                    "TRAILING STOP DINAMICO"
+                    "TRAILING STOP DINAMICO",
+                    image
                 )
 
                 continue
@@ -1188,95 +1233,32 @@ def manage_positions():
         # TIME STOP
         # ----------------------------------
 
-
-def manage_positions():
-
-    positions = get_positions()
-
-    for position in positions:
-
-        address = position[0]
-        entry = safe_float(position[3])
-        highest = safe_float(position[6])
-        opened = position[7]
-
-        if entry <= 0:
-            continue
-
-        pair = get_token_pair(address)
-
-        if not pair:
-            continue
-
-        price = safe_float(pair.get("priceUsd"))
-
-        if price <= 0:
-            continue
-
-        save_snapshot(address, price)
-        update_highest(address, price)
-
-        highest = max(highest, price)
-
-        pnl_percent = (price - entry) / entry * 100
-        peak_percent = (highest - entry) / entry * 100
-
-        # STOP LOSS HARD: chiude la posizione residua a -15%.
-        if pnl_percent <= -STOP_LOSS * 100:
-            paper_sell(position, price, f"STOP LOSS -{STOP_LOSS * 100:.0f}%")
-            continue
-
-        # TAKE PROFIT A SCAGLIONI: ogni percentuale è sul residuo corrente.
-        for target, percent in TAKE_PROFIT_TARGETS:
-            profit_key = f"partial_{address}_{opened}_profit_{target}"
-            if pnl_percent >= target and get_state(profit_key, "0") != "1":
-                if paper_sell_partial(
-                    position, price, percent, f"TAKE PROFIT +{target}%"
-                ):
-                    set_state(profit_key, "1")
-                break
-
-        # Ricarica la posizione aggiornata dopo una possibile vendita parziale.
-        position = next(
-            (p for p in get_positions() if p[0] == address),
-            None
-        )
-        if position is None:
-            continue
-
-        # TRAILING STOP: protegge i guadagni e si stringe con i massimi più alti.
-        if peak_percent >= TRAILING_ACTIVATION * 100:
-            if peak_percent >= 100:
-                trailing_distance = 0.06
-            elif peak_percent >= 50:
-                trailing_distance = 0.08
-            else:
-                trailing_distance = TRAILING_DISTANCE
-
-            trailing_price = highest * (1 - trailing_distance)
-            if price <= trailing_price:
-                paper_sell(position, price, "TRAILING STOP DINAMICO")
-                continue
-
-        # CONTROLLO MOMENTUM
-        price_change = pair.get("priceChange") or {}
-        change_5m = safe_float(price_change.get("m5"))
-        change_1h = safe_float(price_change.get("h1"))
-
-        # TIME STOP: mantengo le tempistiche già presenti nel bot.
         try:
+
             opened_at = datetime.fromisoformat(opened)
+
             if opened_at.tzinfo is None:
                 opened_at = opened_at.replace(tzinfo=timezone.utc)
+
             age_hours = (
                 datetime.now(timezone.utc) - opened_at
             ).total_seconds() / 3600
+
         except Exception:
+
             age_hours = 0
 
         if age_hours >= TIME_STOP_HOURS:
+
             if pnl_percent <= TIME_STOP_MIN_PNL:
-                paper_sell(position, price, "TIME STOP")
+
+                paper_sell(
+                    position,
+                    price,
+                    "TIME STOP",
+                    image
+                )
+
                 continue
 
             if (
@@ -1285,7 +1267,16 @@ def manage_positions():
                 and change_1h < 0
                 and age_hours >= TIME_STOP_HOURS * 2
             ):
-                paper_sell(position, price, "MOMENTUM DEBOLE")
+
+                paper_sell(
+                    position,
+                    price,
+                    "MOMENTUM DEBOLE",
+                    image
+                )
+
+                continue
+
 
 # ==========================================
 # CLASSIFICA DEI MIGLIORI TOKEN
@@ -1385,9 +1376,10 @@ async def send_event_notifications(context):
 
             image_url = event.get("image", "")
 
-            if side == "BUY" and image_url:
+            if image_url:
 
                 try:
+
                     await context.bot.send_photo(
                         chat_id=int(ADMIN_USER_ID),
                         photo=image_url,
