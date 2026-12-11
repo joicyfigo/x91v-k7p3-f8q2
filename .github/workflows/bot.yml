@@ -1,3 +1,4 @@
+
 name: FEDE AI TRADING BOT
 
 on:
@@ -41,10 +42,22 @@ jobs:
           python -m pip install --upgrade pip
           pip install -r requirements.txt
 
-      - name: Avvia FEDE AI
+      - name: Avvia FEDE AI con riavvio automatico
         env:
           BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
           ADMIN_USER_ID: ${{ secrets.ADMIN_USER_ID }}
           PYTHONUNBUFFERED: "1"
-        run: python main.py
-        
+        run: |
+          while true; do
+            echo "Avvio FEDE AI..."
+
+            if python main.py; then
+              echo "FEDE AI terminato."
+            else
+              echo "FEDE AI si è interrotto."
+            fi
+
+            echo "Nuovo tentativo tra 10 secondi..."
+            sleep 10
+          done
+          
