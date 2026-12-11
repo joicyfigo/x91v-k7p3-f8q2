@@ -3,9 +3,11 @@ name: FEDE AI TRADING BOT
 
 on:
   workflow_dispatch:
+  schedule:
+    - cron: "0 */6 * * *"
 
 permissions:
-  contents: read
+  contents: write
 
 concurrency:
   group: fede-ai-trading-bot
@@ -19,6 +21,8 @@ jobs:
     steps:
       - name: Scarica progetto
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - name: Configura Python
         uses: actions/setup-python@v5
