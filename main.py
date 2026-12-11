@@ -1055,10 +1055,6 @@ def manage_positions():
         # TIME STOP
         # ----------------------------------
 
-        try:
-
-            opened_at = datetime.fromisoformat(opened)
-
 
 def manage_positions():
 
