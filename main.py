@@ -1,4 +1,3 @@
-
 # ============================================================
 # FEDE AI — SOLANA INTELLIGENCE & PAPER TRADING BOT
 # VERSIONE 3.0
@@ -666,7 +665,7 @@ def select_best_pair(pairs):
 
         liquidity_usd = safe_float(
             liquidity.get("usd")
-        )
+                    )
 
         price = safe_float(
             pair.get("priceUsd")
@@ -1334,678 +1333,8 @@ def calculate_volume_metrics(market):
         acceleration = percentage_change(
             average_5m_from_hour,
             volume_5m
-        )
-
-    volume_liquidity_ratio = (
-        volume_1h / liquidity
-        if liquidity > 0
-        else 0
     )
-
-    return {
-        "volume_acceleration": acceleration,
-        "volume_liquidity_ratio": volume_liquidity_ratio,
-        "volume_5m": volume_5m,
-        "volume_1h": volume_1h,
-        "volume_24h": volume_24h
-    }
-
-
-# ------------------------------------------------------------
-# RILEVAMENTO DI ATTIVITÀ ANOMALA
-# ------------------------------------------------------------
-
-def detect_market_anomalies(market, history_metrics):
-
-    anomalies = []
-
-    price = safe_float(
-        market.get("price")
-    )
-
-    liquidity = safe_float(
-        market.get("liquidity")
-    )
-
-    market_cap = safe_float(
-        market.get("market_cap")
-    )
-
-    volume_5m = safe_float(
-        market.get("volume_5m")
-    )
-
-    buys = safe_int(
-        market.get("buys_5m")
-    )
-
-    sells = safe_int(
-        market.get("sells_5m")
-    )
-
-    age = market.get("age_minutes")
-
-    if price <= 0:
-        anomalies.append("PREZZO_NON_VALIDO")
-
-    if liquidity <= 0:
-        anomalies.append("LIQUIDITA_ASSENTE")
-
-    if market_cap <= 0:
-        anomalies.append("MARKET_CAP_NON_DISPONIBILE")
-
-    if liquidity > 0 and volume_5m > liquidity * 3:
-        anomalies.append("VOLUME_ELEVATO_RISPETTO_LIQUIDITA")
-
-    if buys + sells > 0:
-
-        if buys > 0 and sells == 0:
-            anomalies.append("SOLO_ACQUISTI_NEL_CAMPIONE")
-
-        elif sells > buys * 5:
-            anomalies.append("PRESSIONE_VENDITE_ELEVATA")
-
-    if age is not None and age < 3:
-        anomalies.append("COPPIA_APPENA_CREATA")
-
-    if (
-        history_metrics["price_volatility"] > 30
-        and history_metrics["history_count"] >= 5
-    ):
-        anomalies.append("VOLATILITA_ESTREMA")
-
-    if (
-        history_metrics["liquidity_change"] < -30
-        and history_metrics["history_count"] >= 3
-    ):
-        anomalies.append("LIQUIDITA_IN_FORTE_CALO")
-
-    return anomalies
-
-
-# ------------------------------------------------------------
-# PUNTEGGIO MOMENTUM
-# ------------------------------------------------------------
-
-def calculate_momentum_score(market, history_metrics):
-
-    score = 0.0
-
-    change_5m = safe_float(
-        market.get("change_5m")
-    )
-
-    change_1h = safe_float(
-        market.get("change_1h")
-    )
-
-    change_6h = safe_float(
-        market.get("change_6h")
-    )
-
-    change_24h = safe_float(
-        market.get("change_24h")
-    )
-
-    if 0 < change_5m < 15:
-        score += 12
-
-    elif change_5m >= 15:
-        score += 7
-
-    elif change_5m < -10:
-        score -= 10
-
-    if 0 < change_1h < 40:
-        score += 15
-
-    elif change_1h >= 40:
-        score += 6
-
-    elif change_1h < -20:
-        score -= 12
-
-    if 0 < change_6h < 80:
-        score += 10
-
-    elif change_6h >= 80:
-        score += 3
-
-    elif change_6h < -30:
-        score -= 10
-
-    if change_24h > 0:
-        score += 5
-
-    elif change_24h < -50:
-        score -= 8
-
-    historical_momentum = safe_float(
-        history_metrics["price_momentum"]
-    )
-
-    if historical_momentum > 0:
-        score += min(
-            10,
-            historical_momentum / 5
-        )
-
-    elif historical_momentum < 0:
-        score -= min(
-            10,
-            abs(historical_momentum) / 5
-        )
-
-    return clamp(score, 0, 40)
-
-
-# ------------------------------------------------------------
-# PUNTEGGIO ATTIVITÀ E VOLUME
-# ------------------------------------------------------------
-
-def calculate_activity_score(market, volume_metrics):
-
-    score = 0.0
-
-    volume_5m = safe_float(
-        market.get("volume_5m")
-    )
-
-    volume_1h = safe_float(
-        market.get("volume_1h")
-    )
-
-    buys = safe_int(
-        market.get("buys_5m")
-    )
-
-    sells = safe_int(
-        market.get("sells_5m")
-    )
-
-    total_transactions = buys + sells
-
-    acceleration = safe_float(
-        volume_metrics["volume_acceleration"]
-    )
-
-    if volume_5m > 100:
-        score += 5
-
-    if volume_5m > 1000:
-        score += 5
-
-    if volume_1h > 5000:
-        score += 5
-
-    if acceleration > 50:
-        score += 8
-
-    if acceleration > 150:
-        score += 5
-
-    if total_transactions >= 10:
-        score += 5
-
-    if total_transactions >= 30:
-        score += 5
-
-    if buys > sells and total_transactions > 0:
-        score += 5
-
-    elif sells > buys * 2:
-        score -= 8
-
-    return clamp(score, 0, 35)
-
-
-# ------------------------------------------------------------
-# PUNTEGGIO LIQUIDITÀ E STRUTTURA
-# ------------------------------------------------------------
-
-def calculate_market_structure_score(market):
-
-    score = 0.0
-
-    liquidity = safe_float(
-        market.get("liquidity")
-    )
-
-    market_cap = safe_float(
-        market.get("market_cap")
-    )
-
-    fdv = safe_float(
-        market.get("fdv")
-    )
-
-    if liquidity >= 3000:
-        score += 5
-
-    if liquidity >= 10000:
-        score += 5
-
-    if liquidity >= 50000:
-        score += 5
-
-    if market_cap > 0 and liquidity > 0:
-
-        ratio = market_cap / liquidity
-
-        if 2 <= ratio <= 20:
-            score += 10
-
-        elif ratio <= 40:
-            score += 5
-
-    if fdv > 0 and market_cap > 0:
-
-        if fdv / market_cap <= 1.5:
-            score += 5
-
-    return clamp(score, 0, 30)
-
-
-# ------------------------------------------------------------
-# PUNTEGGIO EARLY OPPORTUNITY
-# ------------------------------------------------------------
-
-def calculate_early_score(market, history_metrics):
-
-    score = 0.0
-
-    age = market.get("age_minutes")
-
-    liquidity = safe_float(
-        market.get("liquidity")
-    )
-
-    volume = safe_float(
-        market.get("volume_1h")
-    )
-
-    acceleration = safe_float(
-        history_metrics["volume_acceleration"]
-    )
-
-    if age is not None:
-
-        if 5 <= age <= 60:
-            score += 20
-
-        elif 60 < age <= 240:
-            score += 15
-
-        elif 240 < age <= 720:
-            score += 8
-
-        elif age < 5:
-            score += 5
-
-    if liquidity >= 5000:
-        score += 10
-
-    if volume >= 1000:
-        score += 10
-
-    if acceleration >= 50:
-        score += 15
-
-    elif acceleration >= 20:
-        score += 8
-
-    if safe_float(market.get("buys_5m")) > safe_float(
-        market.get("sells_5m")
-    ):
-        score += 10
-
-    if history_metrics["history_count"] >= 6:
-        score += 10
-
-    return clamp(score, 0, 100)
-
-
-# ------------------------------------------------------------
-# ANALISI COMPLETA DEL TOKEN
-# ------------------------------------------------------------
-
-def analyze_token(market):
-
-    if not isinstance(market, dict):
-        return None
-
-    address = market.get("address", "")
-
-    if not valid_solana_address(address):
-        return None
-
-    history_metrics = calculate_history_metrics(
-        address
-    )
-
-    pressure = calculate_buy_pressure(
-        market
-    )
-
-    volume_metrics = calculate_volume_metrics(
-        market
-    )
-
-    anomalies = detect_market_anomalies(
-        market,
-        history_metrics
-    )
-
-    momentum_score = calculate_momentum_score(
-        market,
-        history_metrics
-    )
-
-    activity_score = calculate_activity_score(
-        market,
-        volume_metrics
-    )
-
-    structure_score = calculate_market_structure_score(
-        market
-    )
-
-    # La sicurezza viene completata nella PARTE 4.
-    # Per ora non viene considerata verificata.
-    safety_score = 0.0
-
-    opportunity_score = (
-        momentum_score
-        + activity_score
-        + structure_score
-    )
-
-    # Penalità per anomalie di mercato.
-    if "LIQUIDITA_IN_FORTE_CALO" in anomalies:
-        opportunity_score -= 20
-
-    if "PRESSIONE_VENDITE_ELEVATA" in anomalies:
-        opportunity_score -= 10
-
-    if "VOLATILITA_ESTREMA" in anomalies:
-        opportunity_score -= 10
-
-    opportunity_score = clamp(
-        opportunity_score,
-        0,
-        100
-    )
-
-    early_score = calculate_early_score(
-        market,
-        history_metrics
-    )
-
-    result = {
-
-        **market,
-
-        "opportunity_score": round(
-            opportunity_score,
-            2
-        ),
-
-        "safety_score": safety_score,
-
-        "early_score": round(
-            early_score,
-            2
-        ),
-
-        "momentum_score": round(
-            momentum_score,
-            2
-        ),
-
-        "activity_score": round(
-            activity_score,
-            2
-        ),
-
-        "structure_score": round(
-            structure_score,
-            2
-        ),
-
-        "buy_pressure": round(
-            pressure["buy_pressure"],
-            2
-        ),
-
-        "sell_pressure": round(
-            pressure["sell_pressure"],
-            2
-        ),
-
-        "volume_acceleration": round(
-            volume_metrics["volume_acceleration"],
-            2
-        ),
-
-        "history_metrics": history_metrics,
-
-        "anomalies": anomalies,
-
-        "analysis_time": utc_now()
-    }
-
-    return result
-
-
-# ------------------------------------------------------------
-# CLASSIFICAZIONE DEL SEGNALE
-# ------------------------------------------------------------
-
-def classify_opportunity(analysis):
-
-    if not analysis:
-        return "UNKNOWN"
-
-    opportunity = safe_float(
-        analysis.get("opportunity_score")
-    )
-
-    early = safe_float(
-        analysis.get("early_score")
-    )
-
-    anomalies = analysis.get("anomalies", [])
-
-    if "LIQUIDITA_IN_FORTE_CALO" in anomalies:
-        return "HIGH_RISK"
-
-    if opportunity >= 85 and early >= 70:
-        return "EXCEPTIONAL_CANDIDATE"
-
-    if opportunity >= 75:
-        return "STRONG_CANDIDATE"
-
-    if opportunity >= 62:
-        return "WATCHLIST"
-
-    return "LOW_PRIORITY"
-
-
-# ------------------------------------------------------------
-# SALVATAGGIO RISULTATI ANALISI
-# ------------------------------------------------------------
-
-def save_analysis(analysis):
-
-    if not analysis:
-        return False
-
-    address = analysis.get("address")
-
-    if not valid_solana_address(address):
-        return False
-
-    with db_connection() as con:
-
-        con.execute("""
-            UPDATE candidates
-            SET opportunity_score = ?,
-                safety_score = ?,
-                early_score = ?,
-                last_seen = ?
-            WHERE address = ?
-        """, (
-
-            analysis["opportunity_score"],
-
-            analysis["safety_score"],
-
-            analysis["early_score"],
-
-            utc_now(),
-
-            address
-
-        ))
-
-        con.execute("""
-            INSERT INTO signal_history (
-                address,
-                opportunity_score,
-                safety_score,
-                early_score,
-                predicted_direction,
-                outcome,
-                created
-            )
-            VALUES (?, ?, ?, ?, ?, ?, ?)
-        """, (
-
-            address,
-
-            analysis["opportunity_score"],
-
-            analysis["safety_score"],
-
-            analysis["early_score"],
-
-            "UNKNOWN",
-
-            "PENDING",
-
-            utc_now()
-
-        ))
-
-        con.commit()
-
-    return True
-
-
-# ============================================================
-# FINE PARTE 3/10
-# NELLA PARTE 4 AGGIUNGEREMO RUGCHECK,
-# ANALISI ON-CHAIN E PROTEZIONE ANTI-RUG.
-# ============================================================
-
-# ============================================================
-# FEDE AI — PARTE 4/10
-# RUGCHECK, ON-CHAIN INTELLIGENCE E ANTI-RUG
-# ============================================================
-
-RUGCHECK_BASE_URL = "https://api.rugcheck.xyz"
-
-
-# ------------------------------------------------------------
-# RUGCHECK: RECUPERO REPORT
-# ------------------------------------------------------------
-
-def fetch_rugcheck_report(address):
-
-    if not valid_solana_address(address):
-        return None
-
-    url = (
-        RUGCHECK_BASE_URL
-        + "/v1/tokens/"
-        + address
-        + "/report"
-    )
-
-    headers = {}
-
-    if RUGCHECK_API_KEY:
-        headers["Authorization"] = (
-            "Bearer " + RUGCHECK_API_KEY
-        )
-
-    return http_get_json(
-        url,
-        headers=headers
-    )
-
-
-# ------------------------------------------------------------
-# NORMALIZZAZIONE RISCHI RUGCHECK
-# ------------------------------------------------------------
-
-def normalize_rugcheck_risks(report):
-
-    if not isinstance(report, dict):
-        return None
-
-    risks = report.get("risks")
-
-    if not isinstance(risks, list):
-        return None
-
-    normalized = []
-
-    for risk in risks:
-
-        if not isinstance(risk, dict):
-            continue
-
-        normalized.append({
-
-            "name": str(
-                risk.get("name", "Unknown")
-            ),
-
-            "description": str(
-                risk.get("description", "")
-            ),
-
-            "level": str(
-                risk.get("level", "unknown")
-            ).lower(),
-
-            "score": safe_float(
-                risk.get("score")
-            )
-
-        })
-
-    return normalized
-
-
-# ------------------------------------------------------------
-# ESTRAZIONE HOLDER
-# ------------------------------------------------------------
-
-def extract_holder_metrics(report):
-
-    if not isinstance(report, dict):
-        return None
-
-    top_holders = report.get("topHolders")
-
-    if not isinstance(top_holders, list):
-        return None
-
-    percentages = []
-
-    for holder in top_holders:
+            for holder in top_holders:
 
         if not isinstance(holder, dict):
             continue
@@ -2374,12 +1703,28 @@ def analyze_onchain_holders(address):
             "reason": "RPC_NON_DISPONIBILE"
         }
 
-    total = sum(
-        safe_float(holder["amount"])
-        for holder in holders
+    # La concentrazione va calcolata sulla supply totale,
+    # non sulla somma dei soli account restituiti da
+    # getTokenLargestAccounts.
+    supply_result = solana_rpc(
+        "getTokenSupply",
+        [
+            address,
+            {"commitment": "confirmed"}
+        ]
     )
 
-    if total <= 0:
+    supply_value = (
+        supply_result.get("value", {})
+        if isinstance(supply_result, dict)
+        else {}
+    )
+
+    total_supply_raw = safe_float(
+        supply_value.get("amount")
+    )
+
+    if total_supply_raw <= 0:
         return {
             "verified": False,
             "holder_count": len(holders),
@@ -2387,53 +1732,34 @@ def analyze_onchain_holders(address):
             "top_5_percent": None,
             "top_10_percent": None,
             "holders": holders,
-            "reason": "SUPPLY_NON_CALCOLABILE"
+            "reason": "SUPPLY_NON_DISPONIBILE"
         }
 
     percentages = []
 
     for holder in holders:
+        raw_amount = safe_float(
+            holder.get("raw_amount")
+        )
 
         percentage = (
-            safe_float(holder["amount"])
-            / total
-            * 100
+            raw_amount / total_supply_raw * 100
         )
 
-        percentages.append(
-            percentage
-        )
+        percentages.append(percentage)
 
     percentages.sort(reverse=True)
 
     return {
-
         "verified": True,
-
+        # Numero di account maggiori restituiti dall'RPC,
+        # non il numero totale dei proprietari del token.
         "holder_count": len(holders),
-
-        "top_1_percent": sum(
-            percentages[:1]
-        ),
-
-        "top_5_percent": sum(
-            percentages[:5]
-        ),
-
-        "top_10_percent": sum(
-            percentages[:10]
-        ),
-
+        "top_1_percent": sum(percentages[:1]),
+        "top_5_percent": sum(percentages[:5]),
+        "top_10_percent": sum(percentages[:10]),
         "holders": holders,
-
-        # ATTENZIONE:
-        # Questi dati riguardano i maggiori account
-        # token restituiti dall'RPC.
-        # Non sono necessariamente proprietari distinti
-        # e non rappresentano l'intera distribuzione.
-
         "reason": None
-
     }
 
 
@@ -2675,7 +2001,6 @@ MODEL_MIN_AUC = 0.60
 
 MODEL_TARGET_RETURN = 15.0
 MODEL_TARGET_MINUTES = 60
-
 _model = None
 _model_enabled = False
 _model_metrics = {}
@@ -3342,75 +2667,8 @@ def predict_positive_movement(analysis):
             "available": False,
             "probability": None,
             "reason": "PREDICTION_ERROR"
-        }
-
-
-# ------------------------------------------------------------
-# STATO APPRENDIMENTO
-# ------------------------------------------------------------
-
-def get_learning_status():
-
-    dataset = load_model_dataset()
-
-    positives = sum(
-        item["target"]
-        for item in dataset
-    )
-
-    negatives = len(dataset) - positives
-
-    return {
-
-        "total_samples": len(dataset),
-
-        "positive_samples": positives,
-
-        "negative_samples": negatives,
-
-        "enabled": _model_enabled,
-
-        "metrics": _model_metrics
-
-    }
-
-
-# ------------------------------------------------------------
-# CICLO APPRENDIMENTO
-# ------------------------------------------------------------
-
-def run_learning_cycle():
-
-    evaluated = evaluate_pending_model_samples()
-
-    dataset = load_model_dataset()
-
-    trained = False
-
-    if len(dataset) >= MODEL_MIN_LABELS:
-
-        trained = train_prediction_model()
-
-    return {
-
-        "evaluated_samples": evaluated,
-
-        "total_samples": len(dataset),
-
-        "trained": trained,
-
-        "status": get_learning_status()
-
-    }
-
-
-# ============================================================
-# FINE PARTE 5/10
-# NELLA PARTE 6 AGGIUNGEREMO IL PAPER TRADING,
-# LA GESTIONE DELLE POSIZIONI E DELLE USCITE.
-# ============================================================
-
-# ============================================================
+                }
+        # ============================================================
 # FEDE AI — PARTE 6/10
 # PAPER TRADING ENGINE
 # ============================================================
@@ -4226,11 +3484,6 @@ def calculate_portfolio_value():
 
 # ============================================================
 # FINE PARTE 6/10
-# NELLA PARTE 7 AGGIUNGEREMO LO SCANNER AUTOMATICO,
-# LA SELEZIONE DEI MIGLIORI TOKEN E IL MOTORE DECISIONALE.
-# ============================================================
-
-# ============================================================
 # FEDE AI — PARTE 7/10
 # SCANNER AUTOMATICO E MOTORE DECISIONALE
 # ============================================================
@@ -5124,10 +4377,6 @@ def scan_once():
 
 # ============================================================
 # FINE PARTE 7/10
-# NELLA PARTE 8 AGGIUNGEREMO STATISTICHE,
-# PORTAFOGLIO, REPORT E STORICO DELLE OPERAZIONI.
-# ============================================================
-
 # ============================================================
 # FEDE AI — PARTE 8/10
 # PORTAFOGLIO, STATISTICHE E STORICO
@@ -5413,10 +4662,15 @@ def get_portfolio_report():
             WHERE key = 'initial_balance'
         """).fetchone()
 
+    account = get_account() or {}
+
     initial_balance = (
         safe_float(initial_row["value"])
         if initial_row
-        else INITIAL_BALANCE
+        else safe_float(
+            account.get("initial_balance"),
+            STARTING_BALANCE
+        )
     )
 
     total_return = (
@@ -5655,8 +4909,6 @@ def format_scan_report(result):
 # NELLA PARTE 9 AGGIUNGEREMO IL BOT TELEGRAM,
 # I COMANDI E I PULSANTI DI CONTROLLO.
 # ============================================================
-
-# ============================================================
 # FEDE AI — PARTE 9/10
 # TELEGRAM CONTROL CENTER
 # ============================================================
@@ -5714,8 +4966,12 @@ def is_authorized_user(user_id):
 
 async def reject_unauthorized(update):
 
-    if update.effective_message:
+    user = update.effective_user
 
+    if user and is_authorized_user(user.id):
+        return False
+
+    if update.effective_message:
         await update.effective_message.reply_text(
             "⛔ Non sei autorizzato a controllare FEDE AI."
         )
@@ -6414,7 +5670,7 @@ def register_telegram_handlers(application):
 
 
 # ============================================================
-# FINE PARTE 9/10
+# FINE PARTE 9/10 
 # NELLA PARTE 10 COLLEGHEREMO TUTTI I COMPONENTI,
 # IL CICLO AUTOMATICO E L'AVVIO DEFINITIVO.
 # ============================================================
