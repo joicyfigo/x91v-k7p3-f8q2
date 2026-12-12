@@ -1,3 +1,4 @@
+
 name: FEDE AI TRADING BOT
 
 on:
@@ -31,7 +32,7 @@ jobs:
       - name: Ripristina database PAPER
         uses: actions/cache@v4
         with:
-          path: paper_trading.db*
+          path: data/fede_ai.sqlite3*
           key: fede-ai-paper-${{ github.ref_name }}-${{ github.run_id }}
           restore-keys: |
             fede-ai-paper-${{ github.ref_name }}-
@@ -40,12 +41,19 @@ jobs:
         run: |
           python -m pip install --upgrade pip
           pip install -r requirements.txt
+          pip install playwright
+
+      - name: Installa Chromium per screenshot Axiom
+        run: |
+          playwright install --with-deps chromium
 
       - name: Avvia FEDE AI con riavvio automatico
         env:
           BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
           ADMIN_USER_ID: ${{ secrets.ADMIN_USER_ID }}
           PHANTOM_CONNECT_URL: ${{ secrets.PHANTOM_CONNECT_URL }}
+          AXIOM_CHART_URL_TEMPLATE: ${{ secrets.AXIOM_CHART_URL_TEMPLATE }}
+          PROFITS_CHANNEL: "@FedeAIProfits"
           PYTHONUNBUFFERED: "1"
         run: |
           while true; do
@@ -58,3 +66,4 @@ jobs:
             echo "Nuovo tentativo tra 10 secondi..."
             sleep 10
           done
+          
