@@ -1328,6 +1328,15 @@ def calculate_volume_metrics(market):
 
         acceleration = 0.0
 
+    
+    average_5m_from_hour = (
+        volume_1h / 12
+        if volume_1h > 0
+        else 0
+    )
+
+    acceleration = 0.0
+
     if average_5m_from_hour > 0:
 
         acceleration = percentage_change(
