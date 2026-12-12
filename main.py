@@ -1302,6 +1302,8 @@ def calculate_buy_pressure(market):
 # ANALISI DEL VOLUME
 # ------------------------------------------------------------
 
+
+
 def calculate_volume_metrics(market):
 
     volume_5m = safe_float(
@@ -1326,15 +1328,6 @@ def calculate_volume_metrics(market):
         else 0
     )
 
-        acceleration = 0.0
-
-    
-    average_5m_from_hour = (
-        volume_1h / 12
-        if volume_1h > 0
-        else 0
-    )
-
     acceleration = 0.0
 
     if average_5m_from_hour > 0:
@@ -1344,43 +1337,18 @@ def calculate_volume_metrics(market):
             volume_5m
         )
 
-    for holder in top_holders:
-
-        if not isinstance(holder, dict):
-            continue
-
-        percentage = safe_float(
-            holder.get("pct")
-        )
-
-        if percentage < 0:
-            continue
-
-        percentages.append(
-            percentage
-        )
-
-    if not percentages:
-        return None
-
-    percentages.sort(reverse=True)
+    volume_liquidity_ratio = (
+        volume_1h / liquidity
+        if liquidity > 0
+        else 0
+    )
 
     return {
-
-        "top_holder_percent": percentages[0],
-
-        "top_5_percent": sum(
-            percentages[:5]
-        ),
-
-        "top_10_percent": sum(
-            percentages[:10]
-        ),
-
-        "holder_count_reported": len(
-            percentages
-        )
-
+        "volume_acceleration": acceleration,
+        "volume_liquidity_ratio": volume_liquidity_ratio,
+        "volume_5m": volume_5m,
+        "volume_1h": volume_1h,
+        "volume_24h": volume_24h
     }
 
 
