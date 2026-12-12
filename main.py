@@ -1326,15 +1326,16 @@ def calculate_volume_metrics(market):
         else 0
     )
 
-    acceleration = 0.0
+        acceleration = 0.0
 
     if average_5m_from_hour > 0:
 
         acceleration = percentage_change(
             average_5m_from_hour,
             volume_5m
-    )
-            for holder in top_holders:
+        )
+
+    for holder in top_holders:
 
         if not isinstance(holder, dict):
             continue
