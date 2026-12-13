@@ -1587,31 +1587,100 @@ async def send_top_trades_report(context):
     start_utc = previous_hour.astimezone(timezone.utc).isoformat()
     end_utc = current_hour.astimezone(timezone.utc).isoformat()
     with db() as con:
+        rows = con.execute(""
+                    break
+                    if exposure + TRADE_AMOUNT > START_BALANCE * MAX_PORTFOLIO_EXPOSURE:
+                        break
+                    if await asyncio.to_thread(paper_buy, token):
+                        bought += 1
+                        exposure += TRADE_AMOUNT
+            else:
+                log.warning("Nuovi acquisti sospesi: limite esposizione/posizioni/drawdown giornaliero.")
+
+            if context is not None:
+                await send_event_notifications(context)
+
+            log.info(
+                "Scansione completata: %s monete analizzate, %s candidate, %s acquisti.",
+                len(addresses),
+                len(candidates),
+                bought
+            )
+
+        except Exception as e:
+            log.exception("Errore durante la scansione: %s", e)
+
+            if context is not None:
+                try:
+                    await context.bot.send_message(
+                        chat_id=int(ADMIN_USER_ID),
+                        text="⚠️ FEDE AI: errore durante la scansione. Controlla i log GitHub Actions."
+                    )
+                except Exception:
+                    pass
+
+
+# ==========================================
+# FINE SCANSIONE
+# ==========================================
+# ==========================================
+# REPORT ORARIO: TOP 5 POSIZIONI CHIUSE
+# ==========================================
+
+async def send_top_trades_report(context):
+    """TOP 5 dei trade chiusi nell'ora italiana appena conclusa, solo in DM."""
+    if not ADMIN_USER_ID:
+        return
+
+    rome_now = datetime.now(ZoneInfo("Europe/Rome"))
+    current_hour = rome_now.replace(minute=0, second=0, microsecond=0)
+    previous_hour = current_hour - timedelta(hours=1)
+
+    start_utc = previous_hour.astimezone(timezone.utc).isoformat()
+    end_utc = current_hour.astimezone(timezone.utc).isoformat()
+
+    with db() as con:
         rows = con.execute("""
             SELECT symbol, invested_total, realized_proceeds, realized_pnl
             FROM trade_sessions
             WHERE is_closed=1 AND closed >= ? AND closed < ?
             ORDER BY realized_pnl DESC LIMIT 5
         """, (start_utc, end_utc)).fetchall()
-    lines = ["🏆 <b>FEDE AI — TOP 5 TRADE CHIUSI</b>",
-             f"<i>{previous_hour.strftime('%d/%m/%Y %H:%M')}–{current_hour.strftime('%H:%M')} (Italia)</i>", ""]
+
+    lines = [
+        "🏆 <b>FEDE AI — TOP 5 TRADE CHIUSI</b>",
+        f"<i>{previous_hour.strftime('%d/%m/%Y %H:%M')}–{current_hour.strftime('%H:%M')} (Italia)</i>",
+        ""
+    ]
+
     if not rows:
         lines.append("Nessun trade chiuso nell'ora precedente.")
-else:
+    else:
         for index, (symbol, invested, proceeds, pnl) in enumerate(rows, 1):
-            invested, proceeds, pnl = safe_float(invested), safe_float(proceeds), safe_float(pnl)
+            invested = safe_float(invested)
+            proceeds = safe_float(proceeds)
+            pnl = safe_float(pnl)
+
             pnl_pct = pnl / invested * 100 if invested > 0 else 0.0
             icon = "🟢" if pnl >= 0 else "🔴"
-            lines.append(f"<b>{index}. {html.escape(str(symbol or '???'))}</b> {icon}\n"
-                         f"PnL netto: <b>${pnl:+.4f} ({pnl_pct:+.2f}%)</b>\n"
-                         f"Investito: ${invested:.4f} | Incassato: ${proceeds:.4f}\n")
+
+            lines.append(
+                f"<b>{index}. {html.escape(str(symbol or '???'))}</b> {icon}\n"
+                f"PnL netto: <b>${pnl:+.4f} ({pnl_pct:+.2f}%)</b>\n"
+                f"Investito: ${invested:.4f} | Incassato: ${proceeds:.4f}\n"
+            )
+
     lines.append("<i>Simulazione PAPER con fee configurate.</i>")
+
     try:
-        await context.bot.send_message(chat_id=int(ADMIN_USER_ID), text="\n".join(lines),
-                                       parse_mode="HTML", disable_web_page_preview=True)
+        await context.bot.send_message(
+            chat_id=int(ADMIN_USER_ID),
+            text="\n".join(lines),
+            parse_mode="HTML",
+            disable_web_page_preview=True
+        )
     except Exception as exc:
         log.error("Errore invio report TOP 5 privato: %s", exc)
-
 
 
 # ==========================================
@@ -1623,6 +1692,7 @@ def wallet_menu_keyboard():
         [InlineKeyboardButton("🔗 Collega Phantom", callback_data="wallet_connect")],
         [InlineKeyboardButton("🔌 Scollega dal bot", callback_data="wallet_disconnect")],
     ])
+
 
 
 def get_linked_wallet(user_id):
