@@ -188,6 +188,7 @@ def init_db():
         if "session_id" not in trade_columns:
             con.execute("ALTER TABLE trades ADD COLUMN session_id TEXT")
 
+        
         # Migrazione delle posizioni aperte già presenti.
         for address, symbol, opened, invested, session_id in con.execute(
             "SELECT address, symbol, opened, invested, session_id FROM positions"
@@ -203,7 +204,8 @@ def init_db():
                     "UPDATE positions SET session_id=? WHERE address=?",
                     (session_id, address)
                 )
-                        con.execute("""
+
+        con.execute("""
             CREATE TABLE IF NOT EXISTS wallet_links (
                 user_id INTEGER PRIMARY KEY,
                 address TEXT NOT NULL,
@@ -213,6 +215,7 @@ def init_db():
 
         con.execute("""
             CREATE TABLE IF NOT EXISTS wallet_connect_tokens (
+
                 token TEXT PRIMARY KEY,
                 user_id INTEGER NOT NULL,
                 expires_at REAL NOT NULL,
