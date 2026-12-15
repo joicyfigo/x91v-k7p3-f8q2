@@ -1,5 +1,0 @@
-python-telegram-bot[job-queue]==22.5
-requests
-matplotlib
-telethon
-psycopg[binary]>=3.2,<4
