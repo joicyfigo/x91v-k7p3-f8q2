@@ -2,4 +2,4 @@ python-telegram-bot[job-queue]==22.5
 requests
 matplotlib
 telethon
-playwright
+psycopg[binary]>=3.2,<4

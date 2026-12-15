@@ -3,7 +3,7 @@ import re
 import time
 import math
 import html
-import sqlite3
+import psycopg
 import uuid
 import asyncio
 import logging
@@ -36,7 +36,7 @@ BOT_TOKEN = os.getenv("BOT_TOKEN", "")
 ADMIN_USER_ID = os.getenv("ADMIN_USER_ID", "")
 TELEGRAM_CHANNEL_ID = os.getenv("TELEGRAM_CHANNEL_ID", "@FedeAIProfits").strip()
 
-DB_FILE = "paper_trading.db"
+DATABASE_URL = os.getenv("DATABASE_URL", "").strip()
 
 CHANNEL_URL = "https://t.me/s/solearlytrending"
 DEX_BASE = "https://api.dexscreener.com"
@@ -113,148 +113,67 @@ SOLANA_RPC_URL = os.getenv("SOLANA_RPC_URL", "https://api.mainnet-beta.solana.co
 # ==========================================
 
 def db():
-    con = sqlite3.connect(DB_FILE, timeout=30)
-    con.execute("PRAGMA journal_mode=WAL")
-    con.execute("PRAGMA busy_timeout=30000")
-    return con
+    """Connessione PostgreSQL persistente su Supabase."""
+    if not DATABASE_URL:
+        raise RuntimeError("DATABASE_URL mancante: configura il GitHub Secret DATABASE_URL")
+    return psycopg.connect(DATABASE_URL, connect_timeout=20)
 
 
 def init_db():
-
+    """Crea lo schema PostgreSQL senza reinizializzare un account già esistente."""
+    statements = [
+        """CREATE TABLE IF NOT EXISTS account (
+            id BIGINT PRIMARY KEY, balance DOUBLE PRECISION NOT NULL)""",
+        """CREATE TABLE IF NOT EXISTS positions (
+            address TEXT PRIMARY KEY, symbol TEXT, name TEXT, entry DOUBLE PRECISION,
+            quantity DOUBLE PRECISION, invested DOUBLE PRECISION, highest DOUBLE PRECISION,
+            opened TEXT, session_id TEXT)""",
+        """CREATE TABLE IF NOT EXISTS trades (
+            id BIGSERIAL PRIMARY KEY, address TEXT, symbol TEXT, side TEXT,
+            price DOUBLE PRECISION, quantity DOUBLE PRECISION, pnl DOUBLE PRECISION,
+            timestamp TEXT, session_id TEXT)""",
+        """CREATE TABLE IF NOT EXISTS snapshots (
+            id BIGSERIAL PRIMARY KEY, address TEXT, price DOUBLE PRECISION, timestamp TEXT)""",
+        """CREATE TABLE IF NOT EXISTS bot_state (key TEXT PRIMARY KEY, value TEXT)""",
+        """CREATE TABLE IF NOT EXISTS trade_sessions (
+            session_id TEXT PRIMARY KEY, address TEXT NOT NULL, symbol TEXT,
+            opened TEXT NOT NULL, closed TEXT, invested_total DOUBLE PRECISION NOT NULL DEFAULT 0,
+            realized_proceeds DOUBLE PRECISION NOT NULL DEFAULT 0,
+            realized_pnl DOUBLE PRECISION NOT NULL DEFAULT 0, is_closed INTEGER NOT NULL DEFAULT 0,
+            entry_metrics TEXT)""",
+        """CREATE TABLE IF NOT EXISTS trade_learning (
+            id BIGSERIAL PRIMARY KEY, session_id TEXT UNIQUE, address TEXT, symbol TEXT,
+            entry_metrics TEXT, realized_pnl DOUBLE PRECISION NOT NULL, closed TEXT NOT NULL)""",
+        """CREATE TABLE IF NOT EXISTS wallet_links (
+            user_id BIGINT PRIMARY KEY, address TEXT NOT NULL, connected_at TEXT NOT NULL)""",
+        """CREATE TABLE IF NOT EXISTS wallet_connect_tokens (
+            token TEXT PRIMARY KEY, user_id BIGINT NOT NULL, expires_at DOUBLE PRECISION NOT NULL,
+            used INTEGER NOT NULL DEFAULT 0)""",
+        "ALTER TABLE positions ADD COLUMN IF NOT EXISTS session_id TEXT",
+        "ALTER TABLE trades ADD COLUMN IF NOT EXISTS session_id TEXT",
+        "ALTER TABLE trade_sessions ADD COLUMN IF NOT EXISTS entry_metrics TEXT",
+    ]
     with db() as con:
-
-        con.execute("""
-            CREATE TABLE IF NOT EXISTS account (
-                id INTEGER PRIMARY KEY,
-                balance REAL NOT NULL
-            )
-        """)
-
-        con.execute("""
-            CREATE TABLE IF NOT EXISTS positions (
-                address TEXT PRIMARY KEY,
-                symbol TEXT,
-                name TEXT,
-                entry REAL,
-                quantity REAL,
-                invested REAL,
-                highest REAL,
-                opened TEXT
-            )
-        """)
-
-        con.execute("""
-            CREATE TABLE IF NOT EXISTS trades (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                address TEXT,
-                symbol TEXT,
-                side TEXT,
-                price REAL,
-                quantity REAL,
-                pnl REAL,
-                timestamp TEXT
-            )
-        """)
-
-        con.execute("""
-            CREATE TABLE IF NOT EXISTS snapshots (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                address TEXT,
-                price REAL,
-                timestamp TEXT
-            )
-        """)
-
-        con.execute("""
-            CREATE TABLE IF NOT EXISTS bot_state (
-                key TEXT PRIMARY KEY,
-                value TEXT
-            )
-        """)
-
-        con.execute("""
-            CREATE TABLE IF NOT EXISTS trade_sessions (
-                session_id TEXT PRIMARY KEY,
-                address TEXT NOT NULL,
-                symbol TEXT,
-                opened TEXT NOT NULL,
-                closed TEXT,
-                invested_total REAL NOT NULL DEFAULT 0,
-                realized_proceeds REAL NOT NULL DEFAULT 0,
-                realized_pnl REAL NOT NULL DEFAULT 0,
-                is_closed INTEGER NOT NULL DEFAULT 0
-            )
-        """)
-
-        position_columns = {r[1] for r in con.execute("PRAGMA table_info(positions)")}
-        if "session_id" not in position_columns:
-            con.execute("ALTER TABLE positions ADD COLUMN session_id TEXT")
-
-        trade_columns = {r[1] for r in con.execute("PRAGMA table_info(trades)")}
-        if "session_id" not in trade_columns:
-            con.execute("ALTER TABLE trades ADD COLUMN session_id TEXT")
-
-        
-        # Migrazione delle posizioni aperte già presenti.
-        for address, symbol, opened, invested, session_id in con.execute(
+        for statement in statements:
+            con.execute(statement)
+        # Inizializza il capitale solo al primissimo avvio: mai sovrascrivere il saldo esistente.
+        con.execute(
+            "INSERT INTO account (id, balance) VALUES (1, %s) ON CONFLICT (id) DO NOTHING",
+            (START_BALANCE,)
+        )
+        # Completa le sessioni mancanti delle posizioni aperte, se presenti.
+        rows = con.execute(
             "SELECT address, symbol, opened, invested, session_id FROM positions"
-        ).fetchall():
+        ).fetchall()
+        for address, symbol, opened, invested, session_id in rows:
             if not session_id:
                 session_id = str(uuid.uuid4())
-                con.execute("""
-                    INSERT OR IGNORE INTO trade_sessions
+                con.execute("""INSERT INTO trade_sessions
                     (session_id, address, symbol, opened, invested_total)
-                    VALUES (?, ?, ?, ?, ?)
-                """, (session_id, address, symbol, opened, invested))
-                con.execute(
-                    "UPDATE positions SET session_id=? WHERE address=?",
-                    (session_id, address)
-                )
-
-        # Dati di ingresso salvati per apprendere dalle caratteristiche dei trade.
-        session_columns = {r[1] for r in con.execute("PRAGMA table_info(trade_sessions)")}
-        if "entry_metrics" not in session_columns:
-            con.execute("ALTER TABLE trade_sessions ADD COLUMN entry_metrics TEXT")
-
-        con.execute("""
-            CREATE TABLE IF NOT EXISTS trade_learning (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                session_id TEXT UNIQUE,
-                address TEXT,
-                symbol TEXT,
-                entry_metrics TEXT,
-                realized_pnl REAL NOT NULL,
-                closed TEXT NOT NULL
-            )
-        """)
-
-        con.execute("""
-            CREATE TABLE IF NOT EXISTS wallet_links (
-                user_id INTEGER PRIMARY KEY,
-                address TEXT NOT NULL,
-                connected_at TEXT NOT NULL
-            )
-        """)
-
-        con.execute("""
-            CREATE TABLE IF NOT EXISTS wallet_connect_tokens (
-
-                token TEXT PRIMARY KEY,
-                user_id INTEGER NOT NULL,
-                expires_at REAL NOT NULL,
-                used INTEGER NOT NULL DEFAULT 0
-            )
-        """)
-
-        row = con.execute(
-            "SELECT balance FROM account WHERE id=1"
-        ).fetchone()
-
-        if row is None:
-            con.execute(
-                "INSERT INTO account (id, balance) VALUES (1, ?)",
-                (START_BALANCE,)
-            )
+                    VALUES (%s, %s, %s, %s, %s) ON CONFLICT (session_id) DO NOTHING""",
+                    (session_id, address, symbol, opened, invested))
+                con.execute("UPDATE positions SET session_id=%s WHERE address=%s",
+                            (session_id, address))
 
 
 def get_balance():
@@ -283,7 +202,7 @@ def save_snapshot(address, price):
         con.execute("""
             INSERT INTO snapshots
             (address, price, timestamp)
-            VALUES (?, ?, ?)
+            VALUES (%s, %s, %s)
         """, (
             address,
             float(price),
@@ -294,7 +213,7 @@ def save_snapshot(address, price):
 def get_price_history(address, limit=SNAPSHOT_LOOKBACK):
     with db() as con:
         rows = con.execute(
-            "SELECT price FROM snapshots WHERE address=? ORDER BY id DESC LIMIT ?",
+            "SELECT price FROM snapshots WHERE address=%s ORDER BY id DESC LIMIT %s",
             (address, int(limit))
         ).fetchall()
     return [safe_float(r[0]) for r in reversed(rows) if safe_float(r[0]) > 0]
@@ -440,7 +359,7 @@ def daily_realized_pnl():
     today = datetime.now(timezone.utc).date().isoformat()
     with db() as con:
         row = con.execute(
-            "SELECT COALESCE(SUM(pnl),0) FROM trades WHERE side='SELL' AND substr(timestamp,1,10)=?",
+            "SELECT COALESCE(SUM(pnl),0) FROM trades WHERE side='SELL' AND substr(timestamp,1,10)=%s",
             (today,)
         ).fetchone()
     return safe_float(row[0] if row else 0)
@@ -456,7 +375,7 @@ def get_state(key, default=None):
 
     with db() as con:
         row = con.execute(
-            "SELECT value FROM bot_state WHERE key=?",
+            "SELECT value FROM bot_state WHERE key=%s",
             (key,)
         ).fetchone()
 
@@ -468,7 +387,7 @@ def set_state(key, value):
     with db() as con:
         con.execute("""
             INSERT INTO bot_state (key, value)
-            VALUES (?, ?)
+            VALUES (%s, %s)
             ON CONFLICT(key)
             DO UPDATE SET value=excluded.value
         """, (key, str(value)))
@@ -1226,7 +1145,7 @@ def paper_buy(token):
             return False
 
         existing = con.execute(
-            "SELECT address FROM positions WHERE address=?", (address,)
+            "SELECT address FROM positions WHERE address=%s", (address,)
         ).fetchone()
         if existing:
             return False
@@ -1236,7 +1155,7 @@ def paper_buy(token):
         now = datetime.now(timezone.utc).isoformat()
 
         con.execute(
-            "UPDATE account SET balance=balance-? WHERE id=1",
+            "UPDATE account SET balance=balance-%s WHERE id=1",
             (total_debit,)
         )
         import json
@@ -1256,7 +1175,7 @@ def paper_buy(token):
         con.execute("""
             INSERT INTO trade_sessions
             (session_id, address, symbol, opened, invested_total, entry_metrics)
-            VALUES (?, ?, ?, ?, ?, ?)
+            VALUES (%s, %s, %s, %s, %s, %s)
         """, (session_id, address, token["symbol"], now, total_debit,
               json.dumps(entry_metrics, separators=(",", ":"))))
 
@@ -1264,7 +1183,7 @@ def paper_buy(token):
             INSERT INTO positions
             (address, symbol, name, entry, quantity, invested,
              highest, opened, session_id)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
         """, (
             address, token["symbol"], token["name"], execution_price, quantity,
             total_debit, execution_price, now, session_id
@@ -1273,9 +1192,9 @@ def paper_buy(token):
         con.execute("""
             INSERT INTO trades
             (address, symbol, side, price, quantity, pnl, timestamp, session_id)
-            VALUES (?, ?, 'BUY', ?, ?, 0, ?, ?)
+            VALUES (%s, %s, 'BUY', %s, %s, 0, %s, %s)
         """, (address, token["symbol"], execution_price, quantity, now, session_id))
-        con.execute("INSERT INTO snapshots(address, price, timestamp) VALUES (?, ?, ?)",
+        con.execute("INSERT INTO snapshots(address, price, timestamp) VALUES (%s, %s, %s)",
                     (address, price, now))
 
     pending_events.append({
@@ -1304,8 +1223,8 @@ def update_highest(address, price):
         con.execute(
             """
             UPDATE positions
-            SET highest = MAX(highest, ?)
-            WHERE address = ?
+            SET highest = MAX(highest, %s)
+            WHERE address = %s
             """,
             (price, address)
         )
@@ -1332,38 +1251,38 @@ def paper_sell(position, price, reason):
 
     with db() as con:
         current = con.execute(
-            "SELECT address FROM positions WHERE address=?", (address,)
+            "SELECT address FROM positions WHERE address=%s", (address,)
         ).fetchone()
         if not current:
             return False
 
         con.execute(
-            "UPDATE account SET balance=balance+? WHERE id=1", (proceeds,)
+            "UPDATE account SET balance=balance+%s WHERE id=1", (proceeds,)
         )
-        con.execute("DELETE FROM positions WHERE address=?", (address,))
+        con.execute("DELETE FROM positions WHERE address=%s", (address,))
         con.execute("""
             INSERT INTO trades
             (address, symbol, side, price, quantity, pnl, timestamp, session_id)
-            VALUES (?, ?, 'SELL', ?, ?, ?, ?, ?)
+            VALUES (%s, %s, 'SELL', %s, %s, %s, %s, %s)
         """, (address, symbol, execution_price, quantity, pnl, now, session_id))
 
         if session_id:
             con.execute("""
                 UPDATE trade_sessions
-                SET realized_proceeds=realized_proceeds+?,
-                    realized_pnl=realized_pnl+?,
-                    closed=?, is_closed=1
-                WHERE session_id=?
+                SET realized_proceeds=realized_proceeds+%s,
+                    realized_pnl=realized_pnl+%s,
+                    closed=%s, is_closed=1
+                WHERE session_id=%s
             """, (proceeds, pnl, now, session_id))
             session_row = con.execute(
-                "SELECT address, symbol, entry_metrics, realized_pnl FROM trade_sessions WHERE session_id=?",
+                "SELECT address, symbol, entry_metrics, realized_pnl FROM trade_sessions WHERE session_id=%s",
                 (session_id,)
             ).fetchone()
             if session_row:
                 con.execute("""
-                    INSERT OR REPLACE INTO trade_learning
+                    INSERT INTO trade_learning
                     (session_id, address, symbol, entry_metrics, realized_pnl, closed)
-                    VALUES (?, ?, ?, ?, ?, ?)
+                    VALUES (%s, %s, %s, %s, %s, %s) ON CONFLICT (session_id) DO UPDATE SET address=EXCLUDED.address, symbol=EXCLUDED.symbol, entry_metrics=EXCLUDED.entry_metrics, realized_pnl=EXCLUDED.realized_pnl, closed=EXCLUDED.closed
                 """, (session_id, session_row[0], session_row[1], session_row[2],
                       safe_float(session_row[3]), now))
 
@@ -1409,29 +1328,29 @@ def paper_sell_partial(position, price, percent, reason):
 
     with db() as con:
         current = con.execute(
-            "SELECT quantity FROM positions WHERE address=?", (address,)
+            "SELECT quantity FROM positions WHERE address=%s", (address,)
         ).fetchone()
         if not current:
             return False
 
         con.execute(
-            "UPDATE account SET balance=balance+? WHERE id=1", (proceeds,)
+            "UPDATE account SET balance=balance+%s WHERE id=1", (proceeds,)
         )
         con.execute("""
-            UPDATE positions SET quantity=?, invested=? WHERE address=?
+            UPDATE positions SET quantity=%s, invested=%s WHERE address=%s
         """, (remaining_quantity, remaining_invested, address))
         con.execute("""
             INSERT INTO trades
             (address, symbol, side, price, quantity, pnl, timestamp, session_id)
-            VALUES (?, ?, 'SELL', ?, ?, ?, ?, ?)
+            VALUES (%s, %s, 'SELL', %s, %s, %s, %s, %s)
         """, (address, symbol, execution_price, sell_quantity, pnl, now, session_id))
 
         if session_id:
             con.execute("""
                 UPDATE trade_sessions
-                SET realized_proceeds=realized_proceeds+?,
-                    realized_pnl=realized_pnl+?
-                WHERE session_id=?
+                SET realized_proceeds=realized_proceeds+%s,
+                    realized_pnl=realized_pnl+%s
+                WHERE session_id=%s
             """, (proceeds, pnl, session_id))
 
     pending_events.append({
@@ -1808,7 +1727,7 @@ async def send_top_trades_report(context):
             """
             SELECT symbol, invested_total, realized_proceeds, realized_pnl
             FROM trade_sessions
-            WHERE is_closed=1 AND closed >= ? AND closed < ?
+            WHERE is_closed=1 AND closed >= %s AND closed < %s
             ORDER BY realized_pnl DESC
             LIMIT 5
             """,
@@ -1833,7 +1752,7 @@ async def send_top_trades_report(context):
             icon = "🟢" if pnl >= 0 else "🔴"
 
             lines.append(
-                f"<b>{index}. {html.escape(str(symbol or '???'))}</b> {icon}\n"
+                f"<b>{index}. {html.escape(str(symbol or '%s%s%s'))}</b> {icon}\n"
                 f"PnL netto: <b>${pnl:+.4f} ({pnl_pct:+.2f}%)</b>\n"
                 f"Investito: ${invested:.4f} | Incassato: ${proceeds:.4f}\n"
             )
@@ -1885,7 +1804,7 @@ async def send_top_trades_report(context):
         rows = con.execute("""
             SELECT symbol, invested_total, realized_proceeds, realized_pnl
             FROM trade_sessions
-            WHERE is_closed=1 AND closed >= ? AND closed < ?
+            WHERE is_closed=1 AND closed >= %s AND closed < %s
             ORDER BY realized_pnl DESC LIMIT 5
         """, (start_utc, end_utc)).fetchall()
 
@@ -1907,7 +1826,7 @@ async def send_top_trades_report(context):
             icon = "🟢" if pnl >= 0 else "🔴"
 
             lines.append(
-                f"<b>{index}. {html.escape(str(symbol or '???'))}</b> {icon}\n"
+                f"<b>{index}. {html.escape(str(symbol or '%s%s%s'))}</b> {icon}\n"
                 f"PnL netto: <b>${pnl:+.4f} ({pnl_pct:+.2f}%)</b>\n"
                 f"Investito: ${invested:.4f} | Incassato: ${proceeds:.4f}\n"
             )
@@ -1940,7 +1859,7 @@ def wallet_menu_keyboard():
 def get_linked_wallet(user_id):
     with db() as con:
         row = con.execute(
-            "SELECT address FROM wallet_links WHERE user_id=?", (int(user_id),)
+            "SELECT address FROM wallet_links WHERE user_id=%s", (int(user_id),)
         ).fetchone()
     return row[0] if row else None
 
@@ -1970,8 +1889,8 @@ async def wallet_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     if query.data == "wallet_disconnect":
         with db() as con:
-            con.execute("DELETE FROM wallet_links WHERE user_id=?", (int(update.effective_user.id),))
-            con.execute("DELETE FROM wallet_connect_tokens WHERE user_id=?", (int(update.effective_user.id),))
+            con.execute("DELETE FROM wallet_links WHERE user_id=%s", (int(update.effective_user.id),))
+            con.execute("DELETE FROM wallet_connect_tokens WHERE user_id=%s", (int(update.effective_user.id),))
         await query.edit_message_text(
             "🔌 Wallet scollegato da FEDE AI.\n\nIl bot non conserverà più l'indirizzo. Questo rimuove il collegamento nel bot, ma non revoca l'autorizzazione del sito nelle Connected Apps di Phantom.",
             reply_markup=wallet_menu_keyboard()
@@ -1988,9 +1907,9 @@ async def wallet_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         token = uuid.uuid4().hex[:10]
         expires_at = time.time() + 600
         with db() as con:
-            con.execute("DELETE FROM wallet_connect_tokens WHERE expires_at < ?", (time.time(),))
+            con.execute("DELETE FROM wallet_connect_tokens WHERE expires_at < %s", (time.time(),))
             con.execute(
-                "INSERT INTO wallet_connect_tokens(token, user_id, expires_at, used) VALUES (?, ?, ?, 0)",
+                "INSERT INTO wallet_connect_tokens(token, user_id, expires_at, used) VALUES (%s, %s, %s, 0)",
                 (token, int(update.effective_user.id), expires_at)
             )
         bot_user = await context.bot.get_me()
@@ -2008,7 +1927,7 @@ async def wallet_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     if query.data == "wallet_cancel":
         with db() as con:
-            con.execute("DELETE FROM wallet_connect_tokens WHERE user_id=?", (int(update.effective_user.id),))
+            con.execute("DELETE FROM wallet_connect_tokens WHERE user_id=%s", (int(update.effective_user.id),))
         await query.edit_message_text("Collegamento Phantom annullato.", reply_markup=wallet_menu_keyboard())
 
 
@@ -2026,17 +1945,17 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
             if re.fullmatch(r"[1-9A-HJ-NP-Za-km-z]{32,44}", address or ""):
                 with db() as con:
                     row = con.execute(
-                        "SELECT user_id, expires_at, used FROM wallet_connect_tokens WHERE token=?",
+                        "SELECT user_id, expires_at, used FROM wallet_connect_tokens WHERE token=%s",
                         (token,)
                     ).fetchone()
                     if row and int(row[0]) == int(update.effective_user.id) and float(row[1]) >= time.time() and int(row[2]) == 0:
                         con.execute(
-                            "INSERT INTO wallet_links(user_id, address, connected_at) VALUES (?, ?, ?) "
+                            "INSERT INTO wallet_links(user_id, address, connected_at) VALUES (%s, %s, %s) "
                             "ON CONFLICT(user_id) DO UPDATE SET address=excluded.address, connected_at=excluded.connected_at",
                             (int(update.effective_user.id), address, datetime.now(timezone.utc).isoformat())
                         )
-                        con.execute("UPDATE wallet_connect_tokens SET used=1 WHERE token=?", (token,))
-                        con.execute("DELETE FROM wallet_connect_tokens WHERE token=?", (token,))
+                        con.execute("UPDATE wallet_connect_tokens SET used=1 WHERE token=%s", (token,))
+                        con.execute("DELETE FROM wallet_connect_tokens WHERE token=%s", (token,))
                         await update.message.reply_text(
                             "✅ Phantom collegato a FEDE AI!\n\nWallet: <code>" + html.escape(address) + "</code>\n\nIl bot può leggere e mostrare l'indirizzo pubblico. Non può firmare o inviare transazioni.",
                             parse_mode="HTML", reply_markup=wallet_menu_keyboard()

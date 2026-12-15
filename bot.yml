@@ -5,9 +5,6 @@ on:
   schedule:
     - cron: "0 */6 * * *"
 
-permissions:
-  contents: write
-
 concurrency:
   group: fede-ai-trading-bot
   cancel-in-progress: false
@@ -16,81 +13,23 @@ jobs:
   run-bot:
     runs-on: ubuntu-latest
     timeout-minutes: 350
-
     steps:
-      # -----------------------------------------
-      # SCARICA IL PROGETTO
-      # -----------------------------------------
-      - name: Scarica progetto
+      - name: Checkout
         uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
-
-      # -----------------------------------------
-      # CONFIGURA PYTHON
-      # -----------------------------------------
-      - name: Configura Python
+      - name: Setup Python
         uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-
-      # -----------------------------------------
-      # RIPRISTINA E SALVA IL DATABASE USATO DA main.py
-      # main.py usa DB_FILE = "paper_trading.db" e SQLite WAL.
-      # La cache viene ripristinata all'avvio e salvata a fine job.
-      # -----------------------------------------
-      - name: Ripristina database PAPER
-        uses: actions/cache@v4
-        with:
-          path: |
-            paper_trading.db
-            paper_trading.db-wal
-            paper_trading.db-shm
-          key: fede-ai-paper-${{ github.ref_name }}-${{ github.run_id }}-${{ github.run_attempt }}
-          restore-keys: |
-            fede-ai-paper-${{ github.ref_name }}-
-
-      # -----------------------------------------
-      # INSTALLA LIBRERIE
-      # -----------------------------------------
-      - name: Installa librerie
+      - name: Install dependencies
         run: |
           python -m pip install --upgrade pip
           pip install -r requirements.txt
-          pip install playwright
-
-      # -----------------------------------------
-      # INSTALLA CHROMIUM PER AXIOM
-      # -----------------------------------------
-      - name: Installa Chromium per screenshot Axiom
-        run: |
-          playwright install --with-deps chromium
-
-      # -----------------------------------------
-      # AVVIA FEDE AI
-      # -----------------------------------------
-      - name: Avvia FEDE AI con riavvio automatico
+      - name: Run FEDE AI
         env:
           BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
           ADMIN_USER_ID: ${{ secrets.ADMIN_USER_ID }}
+          DATABASE_URL: ${{ secrets.DATABASE_URL }}
           PHANTOM_CONNECT_URL: ${{ secrets.PHANTOM_CONNECT_URL }}
-
           TELEGRAM_CHANNEL_ID: "@FedeAIProfits"
-
           PYTHONUNBUFFERED: "1"
-
-        run: |
-          while true; do
-            echo "----------------------------------"
-            echo "AVVIO FEDE AI TRADING BOT"
-            echo "----------------------------------"
-
-            if python main.py; then
-              echo "FEDE AI terminato."
-            else
-              echo "FEDE AI si è interrotto."
-            fi
-
-            echo "Nuovo tentativo tra 10 secondi..."
-            sleep 10
-          done
+        run: python main.py
