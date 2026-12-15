@@ -63,11 +63,6 @@ MAX_MARKET_CAP = 5_000_000
 MIN_LIQUIDITY = 5_000
 MIN_VOLUME_5M = 500
 
-MIN_SCORE = 75
-MAX_OPEN_POSITIONS = 6
-MAX_NEW_BUYS_PER_SCAN = 1
-MAX_PORTFOLIO_EXPOSURE = 0.45  # quota massima del capitale iniziale allocabile
-DAILY_DRAWDOWN_LIMIT = 0.12   # blocco nuovi acquisti dopo -12% giornaliero
 MIN_EXPECTED_LIQUIDITY_USD = 5_000
 ADAPTIVE_EXIT_THRESHOLD = 68
 EMERGENCY_STOP_LOSS = 0.22   # protezione estrema, non take-profit
@@ -1363,9 +1358,8 @@ def rank_candidates(addresses):
             if not token:
                 continue
 
-            # Richiede conferme minime su liquidità, attività e qualità del segnale.
-            if token["score"] < MIN_SCORE:
-                continue
+            # Il punteggio non è una soglia di esclusione: serve a ordinare le opportunità.
+            # Restano i controlli tecnici e di sicurezza sui dati e sulla liquidità.
             if token["liquidity"] < MIN_EXPECTED_LIQUIDITY_USD:
                 continue
             if token["buy_ratio"] < 0.48:
@@ -1523,33 +1517,14 @@ async def run_scan(context=None):
             )
 
             bought = 0
-            positions_now = await asyncio.to_thread(get_positions)
-            exposure = await asyncio.to_thread(get_open_exposure)
-            daily_pnl = await asyncio.to_thread(daily_realized_pnl)
-            daily_limit = START_BALANCE * DAILY_DRAWDOWN_LIMIT
-            can_open = (
-                len(positions_now) < MAX_OPEN_POSITIONS
-                and exposure < START_BALANCE * MAX_PORTFOLIO_EXPOSURE
-                and daily_pnl > -daily_limit
-            )
-            if can_open:
-                for token in candidates:
-                    if bought >= MAX_NEW_BUYS_PER_SCAN:
-                        break
-                    if len(positions_now) + bought >= MAX_OPEN_POSITIONS:
-                        break
-                    
-                    if exposure + TRADE_AMOUNT > START_BALANCE * MAX_PORTFOLIO_EXPOSURE:
-                        break
 
-                    if await asyncio.to_thread(paper_buy, token):
-                        bought += 1
-                        exposure += TRADE_AMOUNT
-
-            else:
-                log.warning(
-                    "Nuovi acquisti sospesi: limite esposizione/posizioni/drawdown giornaliero."
-                )
+            # Nessun blocco giornaliero, nessun tetto al numero di posizioni,
+            # nessun limite agli acquisti per scansione e nessuna soglia minima di score.
+            # L'unico limite operativo è il saldo PAPER realmente disponibile,
+            # verificato atomicamente dentro paper_buy() prima di ogni acquisto.
+            for token in candidates:
+                if await asyncio.to_thread(paper_buy, token):
+                    bought += 1
 
             if context is not None:
                 await send_event_notifications(context)
