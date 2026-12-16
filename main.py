@@ -1413,90 +1413,198 @@ def paper_network_fee_usd():
 # ACQUISTO PAPER
 # ==========================================
 
+
 def paper_buy(token):
 
-    address = token["address"]
+    import json
+
+    address = str(token.get("address") or "").strip()
+    symbol = str(token.get("symbol") or "UNKNOWN")
+    name = str(token.get("name") or symbol)
+
     price = safe_float(token.get("price"))
-    if price <= 0:
+
+    # Controlli fondamentali sui dati.
+    if not address or price <= 0:
+        log.warning("Acquisto rifiutato: indirizzo o prezzo non valido.")
         return False
+
+    liquidity = safe_float(token.get("liquidity"))
+
+    if liquidity <= 0:
+        log.warning("Acquisto rifiutato %s: liquidità non valida.", symbol)
+        return False
+
+    score = safe_float(token.get("score"))
+    pump_score = safe_float(token.get("pump_score"))
+    entry_score = safe_float(token.get("entry_score"))
 
     network_fee = paper_network_fee_usd()
     total_debit = TRADE_AMOUNT + network_fee
+
+    if total_debit <= 0:
+        return False
+
+    execution_price = price * (1 + PAPER_SLIPPAGE_RATE)
+
+    if execution_price <= 0:
+        return False
+
+    quantity = (
+        TRADE_AMOUNT * (1 - FEE_RATE)
+    ) / execution_price
+
+    if quantity <= 0:
+        return False
+
     session_id = str(uuid.uuid4())
+    now = datetime.now(timezone.utc).isoformat()
 
-    with db() as con:
-        balance_row = con.execute(
-            "SELECT balance FROM account WHERE id=1"
-        ).fetchone()
-        if not balance_row or float(balance_row[0]) < total_debit:
-            return False
-
-        existing = con.execute(
-            "SELECT address FROM positions WHERE address=?", (address,)
-        ).fetchone()
-        if existing:
-            return False
-
-        execution_price = price * (1 + PAPER_SLIPPAGE_RATE)
-        quantity = (TRADE_AMOUNT * (1 - FEE_RATE)) / execution_price
-        now = datetime.now(timezone.utc).isoformat()
-
-        con.execute(
-            "UPDATE account SET balance=balance-? WHERE id=1",
-            (total_debit,)
-        )
-        import json
-        entry_metrics = {
-            "score": safe_float(token.get("score")),
-            "pump_score": safe_float(token.get("pump_score")),
-            "volume_acceleration": safe_float(token.get("volume_acceleration")),
-            "buy_ratio": safe_float(token.get("buy_ratio")),
-            "change_5m": safe_float(token.get("change_5m")),
-            "change_1h": safe_float(token.get("change_1h")),
-            "liquidity": safe_float(token.get("liquidity")),
-            "market_cap": safe_float(token.get("market_cap")),
-            "whale_top10_concentration_pct": token.get("whale_top10_concentration_pct"),
-            "market_regime": token.get("market_regime", "unknown"),
-            "entry_score": safe_float(token.get("entry_score"))
-        }
-        con.execute("""
-            INSERT INTO trade_sessions
-            (session_id, address, symbol, opened, invested_total, entry_metrics)
-            VALUES (?, ?, ?, ?, ?, ?)
-        """, (session_id, address, token["symbol"], now, total_debit,
-              json.dumps(entry_metrics, separators=(",", ":"))))
-
-        con.execute("""
-            INSERT INTO positions
-            (address, symbol, name, entry, quantity, invested,
-             highest, opened, session_id)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-        """, (
-            address, token["symbol"], token["name"], execution_price, quantity,
-            total_debit, execution_price, now, session_id
-        ))
-
-        con.execute("""
-            INSERT INTO trades
-            (address, symbol, side, price, quantity, pnl, timestamp, session_id)
-            VALUES (?, ?, 'BUY', ?, ?, 0, ?, ?)
-        """, (address, token["symbol"], execution_price, quantity, now, session_id))
-        con.execute("INSERT INTO snapshots(address, price, timestamp) VALUES (?, ?, ?)",
-                    (address, price, now))
-
-    pending_events.append({
-        "side": "BUY", "symbol": token["symbol"], "name": token["name"],
-        "address": address, "price": execution_price, "market_price": price, "amount": TRADE_AMOUNT,
-        "network_fee": network_fee, "score": token["score"],
-        "url": token.get("url", ""), "image": token.get("image", ""),
-        "liquidity": safe_float(token.get("liquidity")),
+    entry_metrics = {
+        "score": score,
+        "pump_score": pump_score,
+        "entry_score": entry_score,
+        "volume_acceleration": safe_float(
+            token.get("volume_acceleration")
+        ),
+        "buy_ratio": safe_float(token.get("buy_ratio")),
+        "change_5m": safe_float(token.get("change_5m")),
+        "change_1h": safe_float(token.get("change_1h")),
+        "liquidity": liquidity,
+        "market_cap": safe_float(token.get("market_cap")),
         "volume_5m": safe_float(token.get("volume_5m")),
-        "axiom_url": token.get("axiom_url") or axiom_token_url(address),
-        "entry": execution_price
-    })
-    log.info("PAPER BUY %s | Score %s | fee rete $%.6f | slippage %.2f%%",
-             token["symbol"], token["score"], network_fee, PAPER_SLIPPAGE_RATE * 100)
-    return True
+        "volume_1h": safe_float(token.get("volume_1h")),
+        "whale_top10_concentration_pct": token.get(
+            "whale_top10_concentration_pct"
+        ),
+        "market_regime": token.get("market_regime", "unknown"),
+        "entry_price": execution_price,
+        "market_price": price,
+        "entry_timestamp": now
+    }
+
+    try:
+        with db() as con:
+
+            balance_row = con.execute(
+                "SELECT balance FROM account WHERE id=1"
+            ).fetchone()
+
+            if not balance_row:
+                log.error("Account PAPER non trovato.")
+                return False
+
+            balance = safe_float(balance_row[0])
+
+            if balance < total_debit:
+                log.info(
+                    "Saldo insufficiente per %s: $%.4f",
+                    symbol,
+                    balance
+                )
+                return False
+
+            existing = con.execute(
+                "SELECT address FROM positions WHERE address=?",
+                (address,)
+            ).fetchone()
+
+            if existing:
+                log.info("Posizione già aperta su %s.", symbol)
+                return False
+
+            con.execute(
+                "UPDATE account SET balance=balance-? WHERE id=1",
+                (total_debit,)
+            )
+
+            con.execute("""
+                INSERT INTO trade_sessions
+                (session_id, address, symbol, opened,
+                 invested_total, entry_metrics)
+                VALUES (?, ?, ?, ?, ?, ?)
+            """, (
+                session_id,
+                address,
+                symbol,
+                now,
+                total_debit,
+                json.dumps(entry_metrics, separators=(",", ":"))
+            ))
+
+            con.execute("""
+                INSERT INTO positions
+                (address, symbol, name, entry, quantity, invested,
+                 highest, opened, session_id)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """, (
+                address,
+                symbol,
+                name,
+                execution_price,
+                quantity,
+                total_debit,
+                execution_price,
+                now,
+                session_id
+            ))
+
+            con.execute("""
+                INSERT INTO trades
+                (address, symbol, side, price, quantity,
+                 pnl, timestamp, session_id)
+                VALUES (?, ?, 'BUY', ?, ?, 0, ?, ?)
+            """, (
+                address,
+                symbol,
+                execution_price,
+                quantity,
+                now,
+                session_id
+            ))
+
+            con.execute("""
+                INSERT INTO snapshots(address, price, timestamp)
+                VALUES (?, ?, ?)
+            """, (address, price, now))
+
+        pending_events.append({
+            "side": "BUY",
+            "symbol": symbol,
+            "name": name,
+            "address": address,
+            "price": execution_price,
+            "market_price": price,
+            "amount": TRADE_AMOUNT,
+            "network_fee": network_fee,
+            "score": score,
+            "pump_score": pump_score,
+            "entry_score": entry_score,
+            "url": token.get("url", ""),
+            "image": token.get("image", ""),
+            "liquidity": liquidity,
+            "volume_5m": safe_float(token.get("volume_5m")),
+            "axiom_url": token.get("axiom_url") or axiom_token_url(address),
+            "entry": execution_price
+        })
+
+        log.info(
+            "PAPER BUY %s | Score %.1f | Pump %.1f | Entry %.1f | "
+            "Investimento $%.4f | Quantità %.8f",
+            symbol,
+            score,
+            pump_score,
+            entry_score,
+            total_debit,
+            quantity
+        )
+
+        return True
+
+    except Exception:
+        log.exception("Errore PAPER BUY %s (%s)", symbol, address)
+        return False
+
 
 
 # ==========================================
