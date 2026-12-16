@@ -300,34 +300,77 @@ def get_price_history(address, limit=SNAPSHOT_LOOKBACK):
     return [safe_float(r[0]) for r in reversed(rows) if safe_float(r[0]) > 0]
 
 
+
 def adaptive_market_state(address, current_price, pair):
-    """Indicatori conservativi da snapshot: niente OHLC/RSI inventati."""
+    """Analisi di trend, volatilità, pressione e accelerazione dei volumi."""
     history = get_price_history(address)
+
     if not history or history[-1] != current_price:
         history.append(current_price)
+
     returns = []
     for a, b in zip(history[-8:-1], history[-7:]):
         if a > 0:
             returns.append((b / a - 1) * 100)
-    short_trend = (history[-1] / history[-4] - 1) * 100 if len(history) >= 4 else 0.0
-    medium_trend = (history[-1] / history[-10] - 1) * 100 if len(history) >= 10 else 0.0
+
+    short_trend = (
+        (history[-1] / history[-4] - 1) * 100
+        if len(history) >= 4 else 0.0
+    )
+
+    medium_trend = (
+        (history[-1] / history[-10] - 1) * 100
+        if len(history) >= 10 else 0.0
+    )
+
     peak = max(history[-SNAPSHOT_LOOKBACK:]) if history else current_price
     drawdown = (current_price / peak - 1) * 100 if peak > 0 else 0.0
-    volatility = (sum(abs(x) for x in returns) / len(returns)) if returns else 0.0
+
+    volatility = (
+        sum(abs(x) for x in returns) / len(returns)
+        if returns else 0.0
+    )
+
     txns = pair.get("txns") or {}
     m5 = txns.get("m5") or {}
-    buys, sells = safe_float(m5.get("buys")), safe_float(m5.get("sells"))
-    pressure = buys / max(buys + sells, 1)
+
+    buys = safe_float(m5.get("buys"))
+    sells = safe_float(m5.get("sells"))
+    total = buys + sells
+
+    buy_pressure = buys / max(total, 1)
+    sell_pressure = sells / max(total, 1)
+
+    volume = pair.get("volume") or {}
+    volume_5m = safe_float(volume.get("m5"))
+    volume_1h = safe_float(volume.get("h1"))
+
+    expected_5m = max(volume_1h / 12, 1)
+    volume_acceleration = volume_5m / expected_5m
+
     pc = pair.get("priceChange") or {}
     change5 = safe_float(pc.get("m5"))
     change1h = safe_float(pc.get("h1"))
+
     liquidity = safe_float((pair.get("liquidity") or {}).get("usd"))
+
     return {
-        "short_trend": short_trend, "medium_trend": medium_trend,
-        "drawdown": drawdown, "volatility": volatility,
-        "buy_pressure": pressure, "change5": change5, "change1h": change1h,
-        "liquidity": liquidity, "history_points": len(history)
+        "short_trend": short_trend,
+        "medium_trend": medium_trend,
+        "drawdown": drawdown,
+        "volatility": volatility,
+        "buy_pressure": buy_pressure,
+        "sell_pressure": sell_pressure,
+        "change5": change5,
+        "change1h": change1h,
+        "liquidity": liquidity,
+        "volume_acceleration": volume_acceleration,
+        "volume_5m": volume_5m,
+        "volume_1h": volume_1h,
+        "transactions_5m": total,
+        "history_points": len(history)
     }
+
 
 
 def make_token_chart(address, symbol, entry=None, current=None):
@@ -838,81 +881,244 @@ def classify_market_regime(tokens):
             "avg_change_1h": avg1h}
 
 
-def pump_intelligence(volume_5m, volume_1h, buys, sells, change_5m,
-                      change_1h, liquidity, market_cap, age_minutes):
-    """Punteggio probabilistico euristico 0-100, non previsione/garanzia."""
+
+def pump_intelligence(
+    volume_5m, volume_1h, buys, sells, change_5m,
+    change_1h, liquidity, market_cap, age_minutes
+):
+    """Valuta accelerazione, domanda, momentum e qualità del mercato."""
+
     score = 0.0
-    expected_5m_volume = max(volume_1h / 12.0, 1.0)
-    acceleration = volume_5m / expected_5m_volume
-    txn_total = buys + sells
-    buy_pressure = buys / max(txn_total, 1.0)
-    if acceleration >= 3.0: score += 24
-    elif acceleration >= 2.0: score += 18
-    elif acceleration >= 1.3: score += 12
-    elif acceleration >= 0.9: score += 6
-    if txn_total >= 40: score += 12
-    elif txn_total >= 20: score += 9
-    elif txn_total >= 8: score += 5
-    if 0.55 <= buy_pressure <= 0.82: score += 18
-    elif buy_pressure > 0.82: score += 8
-    elif buy_pressure >= 0.50: score += 10
-    if 2 <= change_5m <= 18: score += 12
-    elif 0 < change_5m < 2: score += 7
-    elif change_5m > 18: score += 4  # movimento già esteso: non inseguire
-    if 3 <= change_1h <= 45: score += 10
-    elif change_1h > 45: score += 4
+
+    expected_5m = max(volume_1h / 12.0, 1.0)
+    acceleration = volume_5m / expected_5m
+
+    total = buys + sells
+    buy_pressure = buys / max(total, 1.0)
+
+    # Accelerazione dei volumi.
+    if acceleration >= 3.0:
+        score += 24
+    elif acceleration >= 2.0:
+        score += 19
+    elif acceleration >= 1.4:
+        score += 14
+    elif acceleration >= 1.0:
+        score += 8
+
+    # Attività reale osservata.
+    if total >= 50:
+        score += 14
+    elif total >= 25:
+        score += 11
+    elif total >= 10:
+        score += 7
+    elif total >= 5:
+        score += 3
+
+    # Pressione degli acquisti.
+    if 0.58 <= buy_pressure <= 0.80:
+        score += 18
+    elif 0.52 <= buy_pressure < 0.58:
+        score += 12
+    elif 0.80 < buy_pressure <= 0.90:
+        score += 9
+    elif buy_pressure > 0.90:
+        score -= 5
+
+    # Movimento iniziale, senza inseguire pump già verticali.
+    if 2 <= change_5m <= 12:
+        score += 12
+    elif 0 < change_5m < 2:
+        score += 7
+    elif change_5m > 25:
+        score -= 8
+    elif change_5m < -5:
+        score -= 10
+
+    if 3 <= change_1h <= 40:
+        score += 10
+    elif 0 < change_1h < 3:
+        score += 5
+    elif change_1h > 80:
+        score -= 8
+    elif change_1h < -10:
+        score -= 10
+
+    # Liquidità relativa.
     if liquidity > 0 and market_cap > 0:
         ratio = liquidity / market_cap
-        if ratio >= 0.08: score += 8
-        elif ratio >= 0.04: score += 5
-    if age_minutes is not None and 5 <= age_minutes <= 360: score += 8
-    return round(max(0.0, min(100.0, score))), round(acceleration, 2), round(buy_pressure, 4)
+
+        if ratio >= 0.12:
+            score += 10
+        elif ratio >= 0.06:
+            score += 7
+        elif ratio >= 0.03:
+            score += 3
+        else:
+            score -= 8
+
+    # Età della coppia.
+    if age_minutes is not None:
+        if 10 <= age_minutes <= 240:
+            score += 8
+        elif 5 <= age_minutes < 10:
+            score += 4
+        elif age_minutes > 1440:
+            score -= 3
+
+    return (
+        round(max(0.0, min(100.0, score))),
+        round(acceleration, 2),
+        round(buy_pressure, 4)
+    )
+
 
 
 def optimize_entry_score(token):
-    """Ranking d'ingresso morbido: premia setup in accelerazione non verticali."""
+    """Premia accelerazione sana e penalizza gli ingressi tardivi."""
+
     pump = safe_float(token.get("pump_score"))
-    accel = safe_float(token.get("volume_acceleration"))
-    c5 = safe_float(token.get("change_5m"))
-    c1 = safe_float(token.get("change_1h"))
-    score = pump * 0.55
-    if 1.15 <= accel <= 4.5: score += 12
-    elif accel > 4.5: score += 4
-    if 1 <= c5 <= 12: score += 10
-    elif c5 > 25: score -= 8
-    if 3 <= c1 <= 50: score += 8
-    elif c1 > 100: score -= 10
-    if token.get("market_regime") == "risk_on_expansion": score += 5
-    elif token.get("market_regime") == "risk_off_contraction": score -= 5
-    return round(score, 2)
+    acceleration = safe_float(token.get("volume_acceleration"))
+    change5 = safe_float(token.get("change_5m"))
+    change1h = safe_float(token.get("change_1h"))
+    buy_ratio = safe_float(token.get("buy_ratio"))
+    liquidity_ratio = safe_float(token.get("liquidity_mc_ratio"))
+
+    score = pump * 0.60
+
+    if 1.2 <= acceleration <= 3.5:
+        score += 14
+    elif 3.5 < acceleration <= 5:
+        score += 7
+    elif acceleration > 5:
+        score -= 5
+    elif acceleration < 0.7:
+        score -= 8
+
+    if 1 <= change5 <= 10:
+        score += 10
+    elif 10 < change5 <= 18:
+        score += 5
+    elif change5 > 25:
+        score -= 12
+    elif change5 < -3:
+        score -= 10
+
+    if 3 <= change1h <= 40:
+        score += 8
+    elif change1h > 70:
+        score -= 10
+    elif change1h < -10:
+        score -= 10
+
+    if 0.55 <= buy_ratio <= 0.82:
+        score += 8
+    elif buy_ratio > 0.90:
+        score -= 6
+
+    if liquidity_ratio >= 0.10:
+        score += 6
+    elif liquidity_ratio < 0.04:
+        score -= 8
+
+    if token.get("market_regime") == "risk_on_expansion":
+        score += 6
+    elif token.get("market_regime") == "risk_off_contraction":
+        score -= 8
+
+    whale = token.get("whale_top10_concentration_pct")
+
+    if whale is not None:
+        whale = safe_float(whale)
+
+        if whale >= 80:
+            score -= 15
+        elif whale >= 65:
+            score -= 9
+        elif whale >= 50:
+            score -= 4
+
+    return round(max(0.0, min(100.0, score)), 2)
+
 
 
 def learning_feature_adjustment(token):
-    """Piccolo aggiustamento basato su esempi chiusi; neutro con pochi dati."""
+    """Confronta il nuovo token con le caratteristiche dei trade passati."""
+
+    import json
+
     try:
         with db() as con:
-            rows = con.execute(
-                "SELECT entry_metrics, realized_pnl FROM trade_learning ORDER BY id DESC LIMIT 100"
-            ).fetchall()
+            rows = con.execute("""
+                SELECT entry_metrics, realized_pnl
+                FROM trade_learning
+                WHERE entry_metrics IS NOT NULL
+                ORDER BY id DESC
+                LIMIT 200
+            """).fetchall()
+
         samples = []
+
         for raw, pnl in rows:
             try:
-                import json
                 metrics = json.loads(raw or "{}")
-                if "pump_score" in metrics:
-                    samples.append((safe_float(metrics.get("pump_score")), safe_float(pnl)))
+
+                if not metrics:
+                    continue
+
+                samples.append((metrics, safe_float(pnl)))
+
             except Exception:
                 continue
-        if len(samples) < 12:
+
+        if len(samples) < 15:
             return 0.0
-        target = safe_float(token.get("pump_score"))
-        near = [pnl for score, pnl in samples if abs(score - target) <= 12]
-        if len(near) < 5:
+
+        def features(data):
+            return [
+                safe_float(data.get("pump_score")) / 100,
+                min(5, safe_float(data.get("volume_acceleration"))) / 5,
+                safe_float(data.get("buy_ratio")),
+                max(-1, min(1, safe_float(data.get("change_5m")) / 30)),
+                max(-1, min(1, safe_float(data.get("change_1h")) / 100)),
+            ]
+
+        target = features(token)
+        comparisons = []
+
+        for metrics, pnl in samples:
+            old = features(metrics)
+
+            distance = math.sqrt(sum(
+                (a - b) ** 2 for a, b in zip(target, old)
+            ) / len(target))
+
+            similarity = 1 / (0.10 + distance)
+
+            comparisons.append((similarity, pnl))
+
+        comparisons.sort(reverse=True)
+        nearest = comparisons[:12]
+
+        if len(nearest) < 5:
             return 0.0
-        avg = sum(near) / len(near)
-        normalized_return = avg / max(TRADE_AMOUNT, 0.01)
-        return max(-6.0, min(6.0, normalized_return * 8.0))
-    except Exception:
+
+        total_weight = sum(weight for weight, _ in nearest)
+
+        if total_weight <= 0:
+            return 0.0
+
+        expected_pnl = sum(
+            weight * pnl for weight, pnl in nearest
+        ) / total_weight
+
+        normalized = expected_pnl / max(TRADE_AMOUNT, 0.01)
+
+        return round(max(-6.0, min(6.0, normalized * 5)), 2)
+
+    except Exception as exc:
+        log.warning("Apprendimento non disponibile: %s", exc)
         return 0.0
 
 
@@ -1467,51 +1673,92 @@ def adaptive_learning_bias():
     return max(-5.0, min(5.0, (0.50 - win_rate) * 10.0))
 
 
+
 def adaptive_exit_decision(address, state, pnl_percent):
-    """Combina momentum, trend, pressione, volatilità e drawdown."""
+    """Uscita adattiva: nessun Take Profit fisso e nessun limite giornaliero."""
+
     score = 0
     reasons = []
-    if state["short_trend"] < -3.0:
-        score += 18; reasons.append("trend breve in deterioramento")
-    if state["medium_trend"] < -6.0:
-        score += 18; reasons.append("trend medio negativo")
-    if state["buy_pressure"] < 0.35:
-        score += 17; reasons.append("pressione vendite dominante")
-    if state["change5"] < -8.0:
-        score += 18; reasons.append("accelerazione ribassista")
-    elif state["change5"] < -4.0:
-        score += 9; reasons.append("momentum breve debole")
-    if state["change1h"] < -15.0:
-        score += 14; reasons.append("momentum orario molto debole")
-    elif state["change1h"] < -8.0:
-        score += 7; reasons.append("momentum orario negativo")
-    if state["drawdown"] < -14.0:
-        score += 15; reasons.append("forte ritracciamento dal massimo")
-    elif state["drawdown"] < -8.0:
-        score += 8; reasons.append("ritracciamento dal massimo")
-    if state["volatility"] > 10.0 and state["drawdown"] < -7.0:
-        score += 8; reasons.append("volatilità elevata con perdita di forza")
-    if pnl_percent > 0 and state["drawdown"] < -8.0 and score >= 35:
-        score += 7; reasons.append("protezione profitto su trend deteriorato")
 
-    # Soglia adattiva alla volatilità: in alta volatilità evita reazioni a rumore,
-    # ma drawdown dal massimo e segnali critici restano valutati separatamente.
+    if state["short_trend"] < -3:
+        score += 18
+        reasons.append("trend breve negativo")
+
+    if state["medium_trend"] < -6:
+        score += 18
+        reasons.append("trend medio negativo")
+
+    if state["sell_pressure"] > 0.65:
+        score += 18
+        reasons.append("pressione vendite elevata")
+    elif state["buy_pressure"] < 0.35:
+        score += 12
+        reasons.append("domanda debole")
+
+    if state["change5"] < -8:
+        score += 20
+        reasons.append("crollo momentum breve")
+    elif state["change5"] < -4:
+        score += 10
+        reasons.append("momentum in deterioramento")
+
+    if state["change1h"] < -15:
+        score += 15
+        reasons.append("momentum orario molto negativo")
+
+    if state["drawdown"] < -15:
+        score += 18
+        reasons.append("forte perdita dal massimo")
+    elif state["drawdown"] < -9:
+        score += 9
+        reasons.append("ritracciamento dal massimo")
+
+    if state["volume_acceleration"] < 0.45:
+        if state["change5"] < 0:
+            score += 10
+            reasons.append("volumi in forte calo")
+
+    if state["liquidity"] < MIN_EXPECTED_LIQUIDITY_USD * 0.60:
+        score += 25
+        reasons.append("liquidità molto ridotta")
+
+    if state["volatility"] > 12 and state["drawdown"] < -8:
+        score += 8
+        reasons.append("volatilità elevata e perdita di forza")
+
+    if pnl_percent > 0 and state["drawdown"] < -8 and score >= 35:
+        score += 8
+        reasons.append("protezione del profitto")
+
     volatility = safe_float(state.get("volatility"))
-    volatility_adjustment = min(7.0, max(0.0, volatility * 0.25))
-    threshold = max(58.0, min(82.0,
-        ADAPTIVE_EXIT_THRESHOLD + adaptive_learning_bias() + volatility_adjustment))
+
+    threshold = max(
+        58.0,
+        min(
+            82.0,
+            ADAPTIVE_EXIT_THRESHOLD
+            + adaptive_learning_bias()
+            + min(7.0, max(0.0, volatility * 0.25))
+        )
+    )
+
     signal_key = f"adaptive_exit_signal_{address}"
-    if score >= 88:
+
+    if score >= 90:
         set_state(signal_key, 0)
         return True, score, reasons, "segnale critico immediato"
+
     if score >= threshold:
         consecutive = int(safe_float(get_state(signal_key, "0"))) + 1
         set_state(signal_key, consecutive)
+
         if consecutive >= 2:
             set_state(signal_key, 0)
-            return True, score, reasons, "conferma su due scansioni consecutive"
+            return True, score, reasons, "conferma su due scansioni"
+
     else:
         set_state(signal_key, 0)
+
     return False, score, reasons, ""
 
 
