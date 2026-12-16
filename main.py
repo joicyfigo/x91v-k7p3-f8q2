@@ -2110,16 +2110,14 @@ def manage_positions():
 # ==========================================
 
 
-def rank_candidates(addresses):
 
+def rank_candidates(addresses):
     candidates = []
     analyzed = 0
     excluded = 0
-
     seen = set()
 
     for address in addresses:
-
         try:
             address = str(address).strip()
 
@@ -2129,157 +2127,80 @@ def rank_candidates(addresses):
             seen.add(address)
             analyzed += 1
 
+            # analyze_pair calcola già score, pump_score,
+            # volume_acceleration e buy_ratio.
             token = analyze_pair(address)
 
             if not token:
                 excluded += 1
                 continue
 
-            # Verifica dei dati fondamentali.
             liquidity = safe_float(token.get("liquidity"))
             price = safe_float(token.get("price"))
             market_cap = safe_float(token.get("market_cap"))
 
-            if price <= 0 or liquidity < MIN_EXPECTED_LIQUIDITY_USD:
+            if (
+                price <= 0
+                or market_cap <= 0
+                or liquidity < MIN_EXPECTED_LIQUIDITY_USD
+            ):
                 excluded += 1
                 continue
 
-            if market_cap <= 0:
-                excluded += 1
-                continue
-
-            # Rapporto liquidità / market cap.
-            liquidity_ratio = liquidity / market_cap
-
-            token["liquidity_mc_ratio"] = liquidity_ratio
-
-            if liquidity_ratio < 0.02:
-                excluded += 1
-                continue
-
-            # Controllo RugCheck.
+            # Sicurezza RugCheck.
             rug_status, rug_detail = rugcheck_assessment(address)
 
             if rug_status != "safe":
                 log.warning(
                     "Token escluso RugCheck (%s): %s | %s",
-                    rug_status,
-                    address,
-                    rug_detail
+                    rug_status, address, rug_detail
                 )
                 excluded += 1
                 continue
 
-            # Metriche di mercato.
-            volume5 = safe_float(token.get("volume_5m"))
-            volume1h = safe_float(token.get("volume_1h"))
+            # Le metriche provengono direttamente da analyze_pair.
+            token["buys"] = safe_float(token.get("buys"))
+            token["sells"] = safe_float(token.get("sells"))
 
-            acceleration = volume5 / max(volume1h / 12, 1)
-
-            token["volume_acceleration"] = acceleration
-
-            buys = safe_float(token.get("buys_5m"))
-            sells = safe_float(token.get("sells_5m"))
-
-            buy_ratio = buys / max(buys + sells, 1)
-
-            token["buy_ratio"] = buy_ratio
-
-            change5 = safe_float(token.get("change_5m"))
-            change1h = safe_float(token.get("change_1h"))
-
-            token["change_5m"] = change5
-            token["change_1h"] = change1h
-
-            # Valutazione anticipata del pump.
-            pump_score, acceleration, buy_pressure = pump_intelligence(
-                volume5,
-                volume1h,
-                buys,
-                sells,
-                change5,
-                change1h,
-                liquidity,
-                market_cap,
-                token.get("age_minutes")
-            )
-
-            token["pump_score"] = pump_score
-            token["volume_acceleration"] = acceleration
-            token["buy_ratio"] = buy_pressure
-
-            # Penalità per eccesso di concentrazione.
-            whale_concentration = token.get(
-                "whale_top10_concentration_pct"
-            )
-
-            if whale_concentration is not None:
-                whale_concentration = safe_float(
-                    whale_concentration
-                )
-
-                if whale_concentration >= 85:
-                    log.warning(
-                        "Concentrazione elevata: %s %.1f%%",
-                        address,
-                        whale_concentration
-                    )
-
-            # Registra candidato.
             candidates.append(token)
 
         except Exception as e:
             excluded += 1
+            log.warning("Analisi fallita %s: %s", address, e)
 
-            log.warning(
-                "Analisi fallita %s: %s",
-                address,
-                e
-            )
-
-    # Analisi generale del mercato.
+    # Regime generale del mercato.
     regime = classify_market_regime(candidates)
 
     for item in candidates:
-
         item["market_regime"] = regime["regime"]
         item["market_breadth"] = regime["breadth"]
 
         # Punteggio di ingresso.
         entry_score = optimize_entry_score(item)
 
-        # Apprendimento storico.
+        # Apprendimento dai trade chiusi.
         learning_adjustment = learning_feature_adjustment(item)
 
         item["learning_adjustment"] = learning_adjustment
 
         item["entry_score"] = round(
-            max(
-                0,
-                min(
-                    100,
-                    entry_score + learning_adjustment
-                )
-            ),
+            max(0.0, min(100.0, entry_score + learning_adjustment)),
             2
         )
 
         # Punteggio complessivo.
         item["final_score"] = round(
-            (
-                safe_float(item.get("score")) * 0.35
-                + safe_float(item.get("pump_score")) * 0.25
-                + safe_float(item.get("entry_score")) * 0.40
-            ),
+            safe_float(item.get("score")) * 0.35
+            + safe_float(item.get("pump_score")) * 0.25
+            + item["entry_score"] * 0.40,
             2
         )
 
-    # Ranking finale.
     candidates.sort(
         key=lambda item: (
             safe_float(item.get("final_score")),
-            safe_float(item.get("entry_score")),
             safe_float(item.get("pump_score")),
+            safe_float(item.get("entry_score")),
             safe_float(item.get("volume_5m")),
             safe_float(item.get("liquidity"))
         ),
@@ -2295,6 +2216,7 @@ def rank_candidates(addresses):
     )
 
     return candidates
+
 
 
 
@@ -2437,7 +2359,7 @@ async def run_scan(context=None):
                 if safe_float(token.get("price")) <= 0:
                     continue
 
-                if safe_float(token.get("liquidity")) < MIN_LIQUIDITY_USD:
+                if safe_float(token.get("liquidity")) < MIN_EXPECTED_LIQUIDITY_USD:
                     continue
 
                 unique_candidates.append(token)
@@ -2465,7 +2387,7 @@ async def run_scan(context=None):
                     # Controllo di sicurezza dei dati.
                     if (
                         safe_float(token.get("price")) <= 0
-                        or safe_float(token.get("liquidity")) < MIN_LIQUIDITY_USD
+                        or safe_float(token.get("liquidity")) < MIN_EXPECTED_LIQUIDITY_USD
                     ):
                         rejected += 1
                         continue
