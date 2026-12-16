@@ -1870,63 +1870,239 @@ def adaptive_exit_decision(address, state, pnl_percent):
     return False, score, reasons, ""
 
 
-def manage_positions():
-    """Uscite adattive senza take-profit o stop-loss percentuali fissi."""
-    for position in get_positions():
-        address = position[0]
-        entry, highest = safe_float(position[3]), safe_float(position[6])
-        opened = position[7]
-        if entry <= 0:
-            continue
-        pair = get_token_pair(address)
-        if not pair:
-            continue
-        price = safe_float(pair.get("priceUsd"))
-        if price <= 0:
-            continue
-        save_snapshot(address, price)
-        update_highest(address, price)
-        highest = max(highest, price)
-        pnl_percent = (price / entry - 1) * 100
-        state = adaptive_market_state(address, price, pair)
 
-        # Trailing adattivo: distanza più ampia per token molto volatili,
-        # più stretta quando la volatilità osservata è bassa. Solo dopo un profitto.
-        peak_gain_pct = (highest / entry - 1) * 100 if entry > 0 else 0.0
-        peak_drawdown_pct = (price / highest - 1) * 100 if highest > 0 else 0.0
-        if peak_gain_pct >= 18:
-            trail_distance = min(28.0, max(9.0, 10.0 + state["volatility"] * 0.8))
-            if peak_drawdown_pct <= -trail_distance and pnl_percent > 0:
-                paper_sell(position, price,
-                           f"ADAPTIVE PROFIT TRAIL: ritracciamento {peak_drawdown_pct:.1f}% dal massimo")
+def manage_positions():
+    """Gestione evoluta delle posizioni PAPER con uscite adattive."""
+
+    for position in get_positions():
+
+        try:
+            address = position[0]
+            entry = safe_float(position[3])
+            highest = safe_float(position[6])
+            opened = position[7]
+
+            if entry <= 0:
                 continue
 
-        # Un report RugCheck valido e grave accelera l'uscita. API down = nessuna vendita.
-        rug_status, rug_detail = rugcheck_assessment(address)
-        if rug_status == "unsafe":
-            paper_sell(position, price, f"RUGCHECK: {rug_detail}")
-            continue
-        if state["liquidity"] > 0 and state["liquidity"] < MIN_EXPECTED_LIQUIDITY_USD * 0.45:
-            paper_sell(position, price, "EMERGENZA: liquidità collassata")
-            continue
+            pair = get_token_pair(address)
 
-        should_exit, exit_score, reasons, confirmation = adaptive_exit_decision(
-            address, state, pnl_percent
-        )
-        if should_exit:
-            detail = ", ".join(reasons) or "deterioramento del mercato"
-            paper_sell(position, price, f"AI ADAPTIVE EXIT ({exit_score:.0f}): {detail}; {confirmation}")
-            continue
-        try:
-            opened_at = datetime.fromisoformat(opened)
-            if opened_at.tzinfo is None:
-                opened_at = opened_at.replace(tzinfo=timezone.utc)
-            age_hours = (datetime.now(timezone.utc) - opened_at).total_seconds() / 3600
+            if not pair:
+                log.warning("Prezzo non disponibile per %s", address)
+                continue
+
+            price = safe_float(pair.get("priceUsd"))
+
+            if price <= 0:
+                continue
+
+            save_snapshot(address, price)
+            update_highest(address, price)
+
+            highest = max(highest, price)
+
+            pnl_percent = (price / entry - 1) * 100
+            peak_gain_pct = (highest / entry - 1) * 100
+            peak_drawdown_pct = (
+                (price / highest - 1) * 100
+                if highest > 0 else 0
+            )
+
+            state = adaptive_market_state(
+                address,
+                price,
+                pair
+            )
+
+            # 1. CONTROLLO RUGCHECK
+            try:
+                rug_status, rug_detail = rugcheck_assessment(address)
+
+                if rug_status == "unsafe":
+                    paper_sell(
+                        position,
+                        price,
+                        f"RUGCHECK: {rug_detail}"
+                    )
+                    continue
+
+            except Exception:
+                log.exception("Errore RugCheck %s", address)
+
+            # 2. CONTROLLO LIQUIDITÀ
+            liquidity = safe_float(state.get("liquidity"))
+
+            if (
+                liquidity > 0
+                and liquidity < MIN_EXPECTED_LIQUIDITY_USD * 0.45
+            ):
+                paper_sell(
+                    position,
+                    price,
+                    "EMERGENZA: liquidità collassata"
+                )
+                continue
+
+            # 3. PROTEZIONE ADATTIVA DEI PROFITTI
+            if peak_gain_pct >= 12:
+
+                volatility = safe_float(
+                    state.get("volatility")
+                )
+
+                trail_distance = min(
+                    30.0,
+                    max(
+                        7.0,
+                        9.0 + volatility * 0.8
+                    )
+                )
+
+                # Più profitto accumulato = maggiore attenzione
+                # alla perdita di momentum.
+                if peak_gain_pct >= 50:
+                    trail_distance = min(
+                        trail_distance,
+                        18.0
+                    )
+
+                if peak_gain_pct >= 100:
+                    trail_distance = min(
+                        trail_distance,
+                        14.0
+                    )
+
+                if (
+                    peak_drawdown_pct <= -trail_distance
+                    and pnl_percent > 0
+                ):
+                    paper_sell(
+                        position,
+                        price,
+                        (
+                            "ADAPTIVE PROFIT PROTECTION: "
+                            f"ritracciamento {peak_drawdown_pct:.1f}% "
+                            f"dal massimo, profitto attuale "
+                            f"{pnl_percent:.1f}%"
+                        )
+                    )
+                    continue
+
+            # 4. RILEVAMENTO DISTRIBUZIONE
+            sell_pressure = safe_float(
+                state.get("sell_pressure")
+            )
+
+            buy_pressure = safe_float(
+                state.get("buy_pressure")
+            )
+
+            change5 = safe_float(
+                state.get("change5")
+            )
+
+            change1h = safe_float(
+                state.get("change1h")
+            )
+
+            distribution_score = 0
+
+            if sell_pressure >= 0.70:
+                distribution_score += 25
+
+            if buy_pressure <= 0.30:
+                distribution_score += 20
+
+            if change5 <= -5:
+                distribution_score += 20
+
+            if change1h <= -12:
+                distribution_score += 15
+
+            if peak_drawdown_pct <= -10:
+                distribution_score += 15
+
+            if (
+                distribution_score >= 65
+                and pnl_percent > 0
+            ):
+                paper_sell(
+                    position,
+                    price,
+                    (
+                        "DISTRIBUTION DETECTED: "
+                        f"score {distribution_score}/100"
+                    )
+                )
+                continue
+
+            # 5. USCITA AI ADATTIVA
+            should_exit, exit_score, reasons, confirmation = (
+                adaptive_exit_decision(
+                    address,
+                    state,
+                    pnl_percent
+                )
+            )
+
+            if should_exit:
+                detail = ", ".join(reasons)
+
+                paper_sell(
+                    position,
+                    price,
+                    (
+                        f"AI ADAPTIVE EXIT ({exit_score:.0f}): "
+                        f"{detail}; {confirmation}"
+                    )
+                )
+                continue
+
+            # 6. TIME EXIT INTELLIGENTE
+            try:
+                opened_at = datetime.fromisoformat(opened)
+
+                if opened_at.tzinfo is None:
+                    opened_at = opened_at.replace(
+                        tzinfo=timezone.utc
+                    )
+
+                age_hours = (
+                    datetime.now(timezone.utc) - opened_at
+                ).total_seconds() / 3600
+
+            except Exception:
+                age_hours = 0
+
+            if (
+                age_hours >= TIME_STOP_HOURS * 2
+                and state["short_trend"] < 0
+                and state["medium_trend"] < 0
+                and buy_pressure < 0.45
+            ):
+                paper_sell(
+                    position,
+                    price,
+                    "TIME EXIT: momentum debole persistente"
+                )
+                continue
+
+            log.info(
+                "POSITION %s | PNL %.2f%% | PEAK %.2f%% | "
+                "DRAWDOWN %.2f%% | DISTRIBUTION %s",
+                position[1],
+                pnl_percent,
+                peak_gain_pct,
+                peak_drawdown_pct,
+                distribution_score
+            )
+
         except Exception:
-            age_hours = 0
-        if (age_hours >= TIME_STOP_HOURS * 2 and state["short_trend"] < 0
-                and state["medium_trend"] < 0 and state["buy_pressure"] < 0.45):
-            paper_sell(position, price, "TIME EXIT: trend e pressione rimasti deboli")
+            log.exception(
+                "Errore gestione posizione %s",
+                position[0] if position else "UNKNOWN"
+            )
+            continue
 
 
 # ==========================================
