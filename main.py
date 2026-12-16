@@ -1965,6 +1965,7 @@ async def send_event_notifications(context):
 # SCANSIONE INTELLIGENTE FEDE AI
 # ==========================================
 
+
 async def run_scan(context=None):
 
     global latest_candidates
@@ -1974,13 +1975,10 @@ async def run_scan(context=None):
         return
 
     async with scan_lock:
-
         try:
-            log.info("Avvio scansione FEDE AI")
+            log.info("Avvio scansione FEDE AI EVOLVED")
 
-            addresses = await asyncio.to_thread(
-                discover_tokens
-            )
+            addresses = await asyncio.to_thread(discover_tokens)
 
             latest_candidates = {}
 
@@ -1989,33 +1987,104 @@ async def run_scan(context=None):
                 addresses
             )
 
-            for token in candidates:
-                latest_candidates[token["address"]] = token
-
-            await asyncio.to_thread(
-                manage_positions
+            # Ordina i candidati privilegiando qualità e punteggio.
+            candidates = sorted(
+                candidates,
+                key=lambda token: (
+                    safe_float(token.get("score")),
+                    safe_float(token.get("pump_score")),
+                    safe_float(token.get("entry_score"))
+                ),
+                reverse=True
             )
 
-            bought = 0
-            # Nessun blocco giornaliero, tetto posizioni o tetto per scansione.
-            # Ogni acquisto resta comunque subordinato al saldo PAPER e ai controlli
-            # di sicurezza/qualità dati. paper_buy impedisce doppie posizioni sullo stesso token.
+            # Elimina indirizzi duplicati e candidati incompleti.
+            unique_candidates = []
+            seen_addresses = set()
+
             for token in candidates:
-                if await asyncio.to_thread(paper_buy, token):
-                    bought += 1
-                else:
-                    # Se il saldo non basta, gli acquisti successivi non possono riuscire.
-                    if await asyncio.to_thread(get_balance) < TRADE_AMOUNT:
-                        break
+                address = str(token.get("address") or "").strip()
+
+                if not address or address in seen_addresses:
+                    continue
+
+                seen_addresses.add(address)
+
+                if safe_float(token.get("price")) <= 0:
+                    continue
+
+                if safe_float(token.get("liquidity")) < MIN_LIQUIDITY_USD:
+                    continue
+
+                unique_candidates.append(token)
+                latest_candidates[address] = token
+
+            # Prima gestisce le posizioni già aperte.
+            await asyncio.to_thread(manage_positions)
+
+            bought = 0
+            rejected = 0
+            errors = 0
+
+            for token in unique_candidates:
+
+                # Non tenta di acquistare se il saldo non basta.
+                balance = await asyncio.to_thread(get_balance)
+
+                if balance < TRADE_AMOUNT:
+                    log.info("Saldo PAPER insufficiente: fine acquisti.")
+                    break
+
+                address = token["address"]
+
+                try:
+                    # Controllo di sicurezza dei dati.
+                    if (
+                        safe_float(token.get("price")) <= 0
+                        or safe_float(token.get("liquidity")) < MIN_LIQUIDITY_USD
+                    ):
+                        rejected += 1
+                        continue
+
+                    # Non modifica la strategia di paper_buy.
+                    success = await asyncio.to_thread(
+                        paper_buy,
+                        token
+                    )
+
+                    if success:
+                        bought += 1
+                        log.info(
+                            "Acquisto PAPER: %s | score=%s | pump=%s",
+                            token.get("symbol", address[:8]),
+                            token.get("score"),
+                            token.get("pump_score")
+                        )
+                    else:
+                        rejected += 1
+
+                except Exception:
+                    errors += 1
+                    log.exception(
+                        "Errore candidato %s",
+                        address
+                    )
+                    continue
 
             if context is not None:
                 await send_event_notifications(context)
 
             log.info(
-                "Scansione completata: %s monete analizzate, %s candidate, %s acquisti | regime=%s | top pump=%s.",
-                len(addresses), len(candidates), bought,
-                (candidates[0].get("market_regime") if candidates else "unknown"),
-                (candidates[0].get("pump_score") if candidates else "n/a")
+                "Scansione completata | token=%s | candidati=%s | acquisti=%s | rifiutati=%s | errori=%s | regime=%s",
+                len(addresses),
+                len(unique_candidates),
+                bought,
+                rejected,
+                errors,
+                (
+                    unique_candidates[0].get("market_regime")
+                    if unique_candidates else "unknown"
+                )
             )
 
         except Exception as e:
@@ -2025,10 +2094,14 @@ async def run_scan(context=None):
                 try:
                     await context.bot.send_message(
                         chat_id=int(ADMIN_USER_ID),
-                        text="⚠️ FEDE AI: errore durante la scansione. Controlla i log GitHub Actions."
+                        text=(
+                            "⚠️ FEDE AI: errore durante la scansione. "
+                            "Controlla i log GitHub Actions."
+                        )
                     )
                 except Exception:
                     pass
+
 
 
 # ==========================================
